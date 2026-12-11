@@ -132,15 +132,11 @@ function decodeLinkPath(path: string): string {
 }
 
 /**
- * The file a relative link target names. A target starting with "/"
- * resolves from the repository root, as GitHub renders it. A URL or an
- * anchor names none.
+ * The decoded path a relative link target names, or undefined for a URL or
+ * an anchor. A path starting with "/" reads from the repository root, as
+ * GitHub renders it.
  */
-function linkedFile(
-  root: string,
-  path: string,
-  target: string,
-): string | undefined {
+function linkPath(target: string): string | undefined {
   if (
     target === "" ||
     /^[a-z][a-z0-9+.-]*:/i.test(target) ||
@@ -150,11 +146,35 @@ function linkedFile(
     return undefined;
   }
 
-  const file = decodeLinkPath(target.split(/[?#]/)[0] ?? "");
+  return decodeLinkPath(target.split(/[?#]/)[0] ?? "");
+}
 
-  return file.startsWith("/")
-    ? join(root, file)
-    : join(root, dirname(path), file);
+function linkedFile(root: string, path: string, linked: string): string {
+  return join(root, linked.startsWith("/") ? "" : dirname(path), linked);
+}
+
+/**
+ * Whether a link from the file at path climbs above the repository at any
+ * step, even one a later step comes back from: the folder it climbs back
+ * through has another name once installed.
+ */
+function leavesRepository(path: string, linked: string): boolean {
+  const start = linked.startsWith("/") ? [] : dirname(path).split("/");
+  let depth = start.filter((segment) => segment !== ".").length;
+
+  for (const segment of linked.split("/")) {
+    if (segment === "..") {
+      depth -= 1;
+    } else if (segment !== "" && segment !== ".") {
+      depth += 1;
+    }
+
+    if (depth < 0) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function isOutside(path: string, folder: string): boolean {
@@ -174,9 +194,13 @@ export function missingLinkTargets(
   markdown: string,
 ): LinkTarget[] {
   const isMissing = (target: string): boolean => {
-    const file = linkedFile(root, path, target);
+    const linked = linkPath(target);
 
-    return file !== undefined && !isOutside(file, root) && !existsSync(file);
+    return (
+      linked !== undefined &&
+      !leavesRepository(path, linked) &&
+      !existsSync(linkedFile(root, path, linked))
+    );
   };
 
   return linkTargets(markdown, isMissing).filter(({ target }) =>
@@ -195,16 +219,19 @@ export function outsideLinkTargets(
 ): LinkTarget[] {
   const realRoot = realpathSync(root);
   const leaves = (target: string): boolean => {
-    const file = linkedFile(root, path, target);
+    const linked = linkPath(target);
 
-    if (file === undefined) {
+    if (linked === undefined) {
       return false;
     }
 
-    return (
-      isOutside(file, root) ||
-      (existsSync(file) && isOutside(realpathSync(file), realRoot))
-    );
+    if (leavesRepository(path, linked)) {
+      return true;
+    }
+
+    const file = linkedFile(root, path, linked);
+
+    return existsSync(file) && isOutside(realpathSync(file), realRoot);
   };
 
   return linkTargets(markdown, leaves).filter(({ target }) => leaves(target));

@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { captureOutput, gitRepo } from "./test-support";
 import {
@@ -230,11 +230,13 @@ describe("outsideLinkTargets", () => {
       const markdown = [
         "[ok](../README.md) [ok](/README.md) [ok](guide.md)",
         "[leaves](../../acme-books/README.md) [symlink](shared.md)",
+        `[comes back](../../${basename(root)}/README.md)`,
       ].join("\n");
 
       expect(outsideLinkTargets(root, "docs/guide.md", markdown)).toEqual([
         { target: "../../acme-books/README.md", line: 2 },
         { target: "shared.md", line: 2 },
+        { target: `../../${basename(root)}/README.md`, line: 3 },
       ]);
       expect(missingLinkTargets(root, "docs/guide.md", markdown)).toEqual([]);
     } finally {
