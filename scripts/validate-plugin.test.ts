@@ -647,6 +647,12 @@ describe("variablePaths", () => {
       'cat ${REPORT:-${CLAUDE_PLUGIN_ROOT}/"report-{draft}.md"}',
       "true;# See ${CLAUDE_PLUGIN_ROOT}/notes/semi.md.",
       'x="$(case "$1" in a) cat ${CLAUDE_PLUGIN_ROOT}/case.md;; esac)"',
+      'x="$(case "$(uname -s)" in Darwin) cat ${CLAUDE_PLUGIN_ROOT}/uname.md;; esac)"',
+      'diff old\\ #draft.md "${CLAUDE_PLUGIN_ROOT}/fleet"/hash.md',
+      "cat <<-EOF",
+      "  EOF",
+      "It's ${CLAUDE_PLUGIN_ROOT}/notes/still.md.",
+      "EOF",
       "```",
       "```console",
       "$ echo 'start'",
@@ -670,7 +676,10 @@ describe("variablePaths", () => {
       { path: "/report-{draft}.md", line: 20 },
       { path: "/notes/semi.md", line: 21 },
       { path: "/case.md", line: 22 },
-      { path: "/scripts/run.sh", line: 27 },
+      { path: "/uname.md", line: 23 },
+      { path: "/fleet/hash.md", line: 24 },
+      { path: "/notes/still.md", line: 27 },
+      { path: "/scripts/run.sh", line: 33 },
     ]);
   });
 
@@ -1366,7 +1375,7 @@ describe("malformed percent escapes", () => {
     try {
       expect(await main(root)).toBe(1);
       expect(output.errors()).toEqual([
-        "::error file=README.md,line=1::README.md:1 links to docs/50%.md, which does not exist. Fix the path or remove the link.",
+        "::error file=README.md,line=1::README.md:1 links to docs/50%25.md, which does not exist. Fix the path or remove the link.",
       ]);
     } finally {
       output.restore();
@@ -1498,6 +1507,18 @@ describe("annotation", () => {
       }),
     ).toBe(
       "::error file=hooks/hooks.json::hooks/hooks.json is not a JSON object.",
+    );
+  });
+
+  test("escapes the path and message, so the run reads them as written", () => {
+    expect(
+      annotation({
+        path: "commands/report,final:v2.md",
+        line: 1,
+        message: "links to 50%.md\nand more.",
+      }),
+    ).toBe(
+      "::error file=commands/report%2Cfinal%3Av2.md,line=1::commands/report,final:v2.md:1 links to 50%25.md%0Aand more.",
     );
   });
 });

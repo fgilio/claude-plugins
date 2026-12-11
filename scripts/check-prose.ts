@@ -18,6 +18,7 @@ import {
   parseIgnorePatterns,
 } from "./ignore-patterns";
 import { lineAt, maskSkippedSource } from "./markdown-source";
+import { fileAnnotation } from "./workflow-command";
 
 const CODE_OPEN = /^<(?:code|kbd|samp|pre)\b[^>]*>$/i;
 const CODE_CLOSE = /^<\/(?:code|kbd|samp|pre)\s*>$/i;
@@ -188,8 +189,8 @@ export async function checkProse(root: string): Promise<{
  * Formats a problem as a GitHub workflow command, so the run attaches it
  * to the line in the diff. Outside Actions it still reads as one line.
  */
-export function annotation({ path, line, message }: FileProseProblem): string {
-  return `::error file=${path},line=${line}::${path}:${line} ${message}`;
+export function annotation(problem: FileProseProblem): string {
+  return fileAnnotation("error", problem);
 }
 
 /**
@@ -197,7 +198,11 @@ export function annotation({ path, line, message }: FileProseProblem): string {
  * directory never leaves a stale line behind.
  */
 export function unusedPatternWarning({ line, source }: IgnorePattern): string {
-  return `::warning file=${PROSE_IGNORE},line=${line}::${PROSE_IGNORE}:${line} "${source}" matches no Markdown file. Fix the pattern or remove the line.`;
+  return fileAnnotation("warning", {
+    path: PROSE_IGNORE,
+    line,
+    message: `"${source}" matches no Markdown file. Fix the pattern or remove the line.`,
+  });
 }
 
 export async function main(root = process.cwd()): Promise<number> {

@@ -9,6 +9,7 @@
 import { basename, join } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
+import { fileAnnotation } from "./workflow-command";
 
 export interface JsonProblem {
   path: string;
@@ -75,7 +76,10 @@ export async function validateJson(root: string): Promise<{
 }
 
 export function annotation({ path, message }: JsonProblem): string {
-  return `::error file=${path}::${path} does not parse as ${isJsonc(path) ? "JSONC" : "JSON"}: ${message}`;
+  return fileAnnotation("error", {
+    path,
+    message: `does not parse as ${isJsonc(path) ? "JSONC" : "JSON"}: ${message}`,
+  });
 }
 
 export async function main(root = process.cwd()): Promise<number> {

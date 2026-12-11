@@ -17,6 +17,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit, pathsGitWouldCommit } from "./git-files";
 import { lineAt } from "./markdown-source";
+import { fileAnnotation } from "./workflow-command";
 
 export interface PluginProblem {
   path: string;
@@ -553,10 +554,22 @@ interface ShellContext {
 }
 
 /** A case statement's opening, up to "in". */
-const CASE = /(?<![^\s;&|()])case\s+\S+\s+in(?![^\s;&|()])/y;
+const CASE =
+  /(?<![^\s;&|()])case\s+(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\])+\s+in(?![^\s;&|()])/y;
 
 /** The word that ends a case statement. */
 const ESAC = /(?<![^\s;&|()])esac(?![^\s;&|()])/y;
+
+/** Whether an odd run of backslashes escapes the character at an index. */
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+
+  while (text.charAt(index - backslashes - 1) === "\\") {
+    backslashes++;
+  }
+
+  return backslashes % 2 === 1;
+}
 
 /** Whether a sticky pattern matches the text at an index. */
 function startsAt(pattern: RegExp, text: string, index: number): boolean {
@@ -591,8 +604,11 @@ function heredocBodiesEnd(
 
       lineStart = lineEnd + 1;
 
-      // The Markdown parser expands tabs to spaces, so <<- strips both.
-      if ((stripsIndent ? line.trimStart() : line) === delimiter) {
+      // The Markdown parser turns a leading tab into 4 spaces, so <<- strips
+      // either.
+      if (
+        (stripsIndent ? line.replace(/^(?:\t| {4})+/, "") : line) === delimiter
+      ) {
         break;
       }
     }
@@ -688,7 +704,8 @@ function shellContextAt(text: string): ShellContext {
     } else if (
       char === "#" &&
       opened?.closer !== "}" &&
-      /^[\s;&|()]?$/.test(text.charAt(index - 1))
+      /^[\s;&|()]?$/.test(text.charAt(index - 1)) &&
+      !isEscaped(text, index - 1)
     ) {
       const lineEnd = text.indexOf("\n", index);
 
@@ -1661,10 +1678,8 @@ export async function validatePlugin(root: string): Promise<{
  * Formats a problem as a GitHub workflow command, so the run attaches it
  * to its file, and to its line when it has one.
  */
-export function annotation({ path, line, message }: PluginProblem): string {
-  return line === undefined
-    ? `::error file=${path}::${path} ${message}`
-    : `::error file=${path},line=${line}::${path}:${line} ${message}`;
+export function annotation(problem: PluginProblem): string {
+  return fileAnnotation("error", problem);
 }
 
 export async function main(root = process.cwd()): Promise<number> {
