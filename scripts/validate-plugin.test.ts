@@ -704,6 +704,10 @@ describe("variablePaths", () => {
       "EOF",
       'export PATH="${CLAUDE_PLUGIN_ROOT}/opt-bin${PATH:+:$PATH}"',
       'PATH+=":${CLAUDE_PLUGIN_ROOT}/appended:/usr/bin"',
+      'export PATH="${CLAUDE_PLUGIN_ROOT}/quoted-sep${PATH:+":$PATH"}"',
+      'echo "Set PATH=${CLAUDE_PLUGIN_ROOT}/notes/README.md"',
+      'CDPATH="${CLAUDE_PLUGIN_ROOT}/cd-folder"',
+      "env PATH=/usr/bin:${CLAUDE_PLUGIN_ROOT}/env-bin make",
       "```",
       "```console",
       "$ echo 'start'",
@@ -756,10 +760,14 @@ describe("variablePaths", () => {
       { path: "/notes/README.md", line: 69 },
       { path: "/opt-bin/", line: 72 },
       { path: "/appended/", line: 73 },
-      { path: "/notes/found.md", line: 78 },
-      { path: "/notes/prompted.md,old", line: 79 },
-      { path: "/notes/pct.md", line: 80 },
-      { path: "/scripts/run.sh", line: 81 },
+      { path: "/quoted-sep/", line: 74 },
+      { path: "/notes/README.md", line: 75 },
+      { path: "/cd-folder/", line: 76 },
+      { path: "/env-bin/", line: 77 },
+      { path: "/notes/found.md", line: 82 },
+      { path: "/notes/prompted.md,old", line: 83 },
+      { path: "/notes/pct.md", line: 84 },
+      { path: "/scripts/run.sh", line: 85 },
     ]);
   });
 
@@ -1272,6 +1280,21 @@ describe("hookCommandPaths", () => {
               },
               {
                 type: "command",
+                command: "env",
+                args: ["-S", "sh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/split.md'"],
+              },
+              {
+                type: "command",
+                command: "sudo",
+                args: [
+                  "-S",
+                  "sh",
+                  "-c",
+                  "cat $CLAUDE_PLUGIN_ROOT/notes/sudo.md",
+                ],
+              },
+              {
+                type: "command",
                 command: "/usr/bin/env",
                 args: [
                   "-i",
@@ -1361,6 +1384,8 @@ describe("hookCommandPaths", () => {
         knownPath: "/notes/dashes.md",
         kind: "shell",
       },
+      { path: "/notes/split.md", knownPath: "/notes/split.md", kind: "shell" },
+      { path: "/notes/sudo.md", knownPath: "/notes/sudo.md", kind: "shell" },
       { path: "/notes/env.md", knownPath: "/notes/env.md", kind: "shell" },
       {
         path: "/notes/env-bare.md",

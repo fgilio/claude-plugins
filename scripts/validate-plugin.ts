@@ -617,14 +617,39 @@ interface ShellContext {
  * is one shell word, quoted parts included.
  */
 const PATH_LIST =
-  /(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]*PATH)\+?=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
+  /(?<![^\s;&|(])([A-Za-z_]*PATH)\+?=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
 
 /** What ends a list entry: a ":", or one an expansion such as ${PATH:+:$PATH} adds. */
-const LIST_SEPARATOR = /:|\$\{\w+:?[-+]:/;
+const LIST_SEPARATOR = /:|\$\{\w+:?[-+]["']?:/;
+
+/** Builtins whose arguments assign, such as export PATH=..., with their options. */
+const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset|-\w+)$/;
+
+/**
+ * The list a PATH-style assignment the text ends in names, such as PATH.
+ * The assignment counts only before the command word, or after a builtin
+ * such as export.
+ */
+function assignedList(textBefore: string): string | undefined {
+  const joined = textBefore.replaceAll("\\\n", "");
+  const line = joined.slice(joined.lastIndexOf("\n") + 1);
+  const assignment = PATH_LIST.exec(line);
+
+  if (!assignment) {
+    return undefined;
+  }
+
+  const isAssignment = commandWords(line.slice(0, assignment.index)).every(
+    (word) => COMMAND_PREFIX.test(word) || ASSIGNING_BUILTIN.test(word),
+  );
+
+  return isAssignment ? assignment[1] : undefined;
+}
 
 /** The lists whose entries are folders, where a file never counts. */
 const FOLDER_LISTS = new Set([
   "PATH",
+  "CDPATH",
   "MANPATH",
   "INFOPATH",
   "LD_LIBRARY_PATH",
@@ -893,6 +918,15 @@ const SHELL_TOKEN =
   /(?:[^\s'"\\;&|(`]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|(`\n]/g;
 const COMMAND_END = /^[;&|(`\n]$/;
 
+/** The words of the command the text ends in, with their quotes. */
+function commandWords(text: string): string[] {
+  const tokens = text.replaceAll("\\\n", "").match(SHELL_TOKEN) ?? [];
+
+  return tokens.slice(
+    tokens.findLastIndex((token) => COMMAND_END.test(token)) + 1,
+  );
+}
+
 /** What stands in for the operand a shell's -c script would be. */
 const SCRIPT_MARK = "\uE004";
 
@@ -911,12 +945,9 @@ function nestedScript(
     return undefined;
   }
 
-  const tokens =
-    textBefore.slice(0, quoteStart).replaceAll("\\\n", "").match(SHELL_TOKEN) ??
-    [];
-  const words = tokens
-    .slice(tokens.findLastIndex((token) => COMMAND_END.test(token)) + 1)
-    .map(withQuotesRemoved);
+  const words = commandWords(textBefore.slice(0, quoteStart)).map(
+    withQuotesRemoved,
+  );
 
   const [command = "", ...args] = words;
 
@@ -1121,10 +1152,7 @@ function pathInCode(
       : context.quote;
   // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
-  const list =
-    kind === "shell"
-      ? PATH_LIST.exec(textBefore.replaceAll("\\\n", ""))?.[1]
-      : undefined;
+  const list = kind === "shell" ? assignedList(textBefore) : undefined;
   const listed =
     list === undefined ? undefined : after.split(LIST_SEPARATOR)[0];
   const element =
@@ -1700,16 +1728,30 @@ const PREFIX_OPTION_WITH_VALUE = new Map([
   ["time", /^-[fo]$/],
 ]);
 
-/** Where the command after any prefixes such as env -u NAME starts. */
-function commandStart(words: readonly unknown[]): number {
+/** The env option whose value env splits into a command line of its own. */
+const ENV_SPLIT_STRING = /^(?:-S|--split-string)$/;
+
+/**
+ * Where the command after any prefixes such as env -u NAME starts, or the
+ * command line an env -S hands on in its place.
+ */
+function commandStart(words: readonly unknown[]): {
+  start: number;
+  commandLine?: unknown;
+} {
   let start = 0;
   let prefix = words[start];
 
   while (isWordLike(prefix, COMMAND_PREFIX)) {
-    const withValue = PREFIX_OPTION_WITH_VALUE.get(prefix.replace(/^.*\//, ""));
+    const name = prefix.replace(/^.*\//, "");
+    const withValue = PREFIX_OPTION_WITH_VALUE.get(name);
     let option = words[++start];
 
     while (isWordLike(option, /^-/)) {
+      if (name === "env" && ENV_SPLIT_STRING.test(option)) {
+        return { start, commandLine: words[start + 1] };
+      }
+
       start += withValue?.test(option) ? 2 : 1;
       option = words[start];
     }
@@ -1717,7 +1759,7 @@ function commandStart(words: readonly unknown[]): number {
     prefix = option;
   }
 
-  return start;
+  return { start };
 }
 
 /** A long shell option that takes the next argument as its value. */
@@ -1726,14 +1768,21 @@ const LONG_OPTION_WITH_VALUE = /^--(?:rcfile|init-file)$/;
 /**
  * The script a command and its args hand a shell with -c, if they do: the
  * first operand, or the one after "--". The shell may follow prefixes such
- * as env, and any -c past its options is an argument of the script.
+ * as env, and any -c past its options is an argument of the script. The
+ * command line an env -S splits reads as a script too.
  */
 function execFormScript(
   command: string,
   commandArgs: readonly unknown[],
 ): string | undefined {
   const words: unknown[] = [command, ...commandArgs];
-  const [shell, ...args] = words.slice(commandStart(words));
+  const { start, commandLine } = commandStart(words);
+
+  if (commandLine !== undefined) {
+    return typeof commandLine === "string" ? commandLine : undefined;
+  }
+
+  const [shell, ...args] = words.slice(start);
 
   if (!isWordLike(shell, SHELL_COMMAND)) {
     return undefined;
