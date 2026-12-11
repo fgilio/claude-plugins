@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
@@ -34,8 +34,16 @@ export interface LinkTarget {
 /** The plugin at a root, with the paths an install of it holds. */
 export interface InstalledPlugin {
   root: string;
-  /** Relative to the root: "" for the root, then each file and folder. */
-  shipped: Set<string>;
+  /** Relative to the root, each file a commit could carry. */
+  files: Set<string>;
+  /** Relative to the root: "" for the root, then each folder above a file. */
+  folders: Set<string>;
+}
+
+/** A path a file system opens, and whether it has to be a folder. */
+interface PathStep {
+  path: string;
+  isFolder: boolean;
 }
 
 /** Why the installed plugin lacks a path inside its root. */
@@ -55,7 +63,15 @@ export interface VariablePath {
   /** The path after the variable, from its leading "/". */
   path: string;
   line: number;
+  /** Where the path sits, which sets how it is read and resolved. */
+  kind: PathKind;
 }
+
+/**
+ * Prose and frontmatter values, code spans and blocks, or a link or image
+ * destination.
+ */
+type PathKind = "text" | "code" | "link";
 
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
@@ -217,7 +233,8 @@ export function isInside(folder: string, path: string): boolean {
  * or in a nested checkout such as CI's copy of the hub) is not part of it.
  */
 export function installedPlugin(root: string): InstalledPlugin {
-  const shipped = new Set([""]);
+  const files = new Set<string>();
+  const folders = new Set([""]);
 
   for (const file of filesGitWouldCommit(root, ["."])) {
     // git lists a nested repository as its folder, and never commits it.
@@ -225,24 +242,32 @@ export function installedPlugin(root: string): InstalledPlugin {
       continue;
     }
 
-    for (let path = file; path !== "."; path = dirname(path)) {
-      shipped.add(path);
+    files.add(file);
+
+    for (let folder = dirname(file); folder !== "."; folder = dirname(folder)) {
+      folders.add(folder);
     }
   }
 
-  return { root, shipped };
+  return { root, files, folders };
 }
 
 /** Why the installed plugin lacks a path inside its root, if it does. */
 function absence(
-  { root, shipped }: InstalledPlugin,
-  path: string,
+  { root, files, folders }: InstalledPlugin,
+  { path, isFolder }: PathStep,
 ): Absence | undefined {
-  if (shipped.has(relative(root, path))) {
+  const fromRoot = relative(root, path);
+
+  if (folders.has(fromRoot) || (!isFolder && files.has(fromRoot))) {
     return undefined;
   }
 
-  return existsSync(path) ? "uncommitted" : "missing";
+  const onDisk = statSync(path, { throwIfNoEntry: false });
+
+  return onDisk !== undefined && (!isFolder || onDisk.isDirectory())
+    ? "uncommitted"
+    : "missing";
 }
 
 /** Whether Claude Code substitutes this variable in this Markdown file. */
@@ -286,7 +311,9 @@ export function brokenLinkTargets(
       ? join(root, file)
       : join(root, dirname(path), file);
 
-    return isInside(root, resolved) ? absence(plugin, resolved) : "outside";
+    return isInside(root, resolved)
+      ? absence(plugin, { path: resolved, isFolder: file.endsWith("/") })
+      : "outside";
   };
 
   return linkTargets(
@@ -371,23 +398,89 @@ function pathInDestination(_before: string, after: string): string | undefined {
     : undefined;
 }
 
+/**
+ * A shell word as a shell reads it on one line: quoted strings, escaped
+ * characters, placeholders such as <name> and plain runs, up to the first
+ * space or punctuation mark that ends a word or a path in other code.
+ */
+function shellWord(text: string): string {
+  const parts =
+    /'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!&\\]+)/y;
+  let word = "";
+
+  for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
+    const [, single, double, escaped, plain] = part;
+
+    // In double quotes a backslash escapes only these characters.
+    word +=
+      single ?? double?.replace(/\\([\\"$`])/g, "$1") ?? escaped ?? plain ?? "";
+  }
+
+  return word;
+}
+
+/**
+ * The path code names right after a variable, given the character before
+ * the variable. Quotes and backslashes join the path as a shell reads
+ * them, so "${CLAUDE_PLUGIN_ROOT}/scripts"/run.sh and
+ * ${CLAUDE_PLUGIN_ROOT}/scripts/render\ chart.sh each name one file.
+ */
+function pathInCode(before: string, after: string): string | undefined {
+  const quoted =
+    before === '"' || before === "'" ? shellWord(`${before}${after}`) : "";
+  const word = quoted === "" ? shellWord(after) : quoted;
+
+  return word.startsWith("/") ? word : undefined;
+}
+
+const PATH_READERS: Record<
+  PathKind,
+  (before: string, after: string) => string | undefined
+> = {
+  text: pathInText,
+  code: pathInCode,
+  link: pathInDestination,
+};
+
+/** Each string in a YAML value, nested ones included. */
+function yamlStrings(value: unknown): string[] {
+  if (typeof value === "string") {
+    return [value];
+  }
+
+  if (Array.isArray(value)) {
+    return value.flatMap((item: unknown) => yamlStrings(item));
+  }
+
+  return isRecord(value) ? Object.values(value).flatMap(yamlStrings) : [];
+}
+
 const onItsOwnLines = (children: string) => `\n${children}\n`;
 
 /**
- * The text of a Markdown document as a parser reads it, each block and
- * code span on lines of its own, and the destinations of its links and
- * images.
+ * The text of a Markdown document as a parser reads it, each block on
+ * lines of its own, with its code spans and blocks, and the destinations
+ * of its links and images.
  */
-function parsedText(markdown: string): { text: string; targets: string[] } {
+function parsedText(markdown: string): {
+  text: string;
+  code: string[];
+  targets: string[];
+} {
+  const code: string[] = [];
   const targets: string[] = [];
   const titles: string[] = [];
+  const setAside = (children: string) => {
+    code.push(children);
+    return "\n";
+  };
 
   const text = Bun.markdown.render(markdown, {
     heading: onItsOwnLines,
     paragraph: onItsOwnLines,
     blockquote: onItsOwnLines,
-    code: onItsOwnLines,
-    codespan: onItsOwnLines,
+    code: setAside,
+    codespan: setAside,
     html: onItsOwnLines,
     list: onItsOwnLines,
     listItem: onItsOwnLines,
@@ -407,7 +500,7 @@ function parsedText(markdown: string): { text: string; targets: string[] } {
     },
   });
 
-  return { text: [text, ...titles].join("\n"), targets };
+  return { text: [text, ...titles].join("\n"), code, targets };
 }
 
 /**
@@ -416,10 +509,11 @@ function parsedText(markdown: string): { text: string; targets: string[] } {
  * code included, so every one counts.
  *
  * The path is read as a Markdown parser reads the text around it, so
- * emphasis, escapes and code span backticks never join it. Each variable
- * is tagged with its index before the parse, which maps what the parser
- * reports back to the source. Text the parser drops (the frontmatter, an
- * unused link definition) is read as written.
+ * emphasis, escapes and code span backticks never join it. Code reads as
+ * a shell reads it, and frontmatter values as YAML decodes them. Each
+ * variable is tagged with its index first, which maps what the parsers
+ * report back to the source. Text they drop (an unused link definition,
+ * frontmatter that does not parse) is read as written.
  */
 export function variablePaths(markdown: string): VariablePath[] {
   const occurrences = [...markdown.matchAll(PATH_VARIABLE)];
@@ -433,53 +527,74 @@ export function variablePaths(markdown: string): VariablePath[] {
       `${source.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${source.slice(index)}`,
     markdown,
   );
-  const { text, targets } = parsedText(tagged.replace(FRONTMATTER, ""));
-  const parsedPaths = new Map<number, string | undefined>();
-  const collect = (
-    parsed: string,
-    pathAfter: (before: string, after: string) => string | undefined,
-  ) => {
+  const { text, code, targets } = parsedText(tagged.replace(FRONTMATTER, ""));
+  const parsedPaths = new Map<
+    number,
+    { path: string | undefined; kind: PathKind }
+  >();
+  const collect = (parsed: string, kind: PathKind) => {
     for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
-      parsedPaths.set(
-        Number(match[1]),
-        pathAfter(
+      parsedPaths.set(Number(match[1]), {
+        kind,
+        path: PATH_READERS[kind](
           parsed.charAt(match.index - 1),
           parsed.slice(match.index + match[0].length).replaceAll(TAG, ""),
         ),
-      );
+      });
     }
   };
 
-  collect(text, pathInText);
-
-  for (const target of targets) {
-    collect(target, pathInDestination);
-  }
+  collect(text, "text");
+  code.forEach((chunk) => collect(chunk, "code"));
+  targets.forEach((target) => collect(target, "link"));
+  frontmatterStrings(FRONTMATTER.exec(tagged)?.[1]).forEach((value) =>
+    collect(value, "text"),
+  );
 
   return occurrences.flatMap((occurrence, position) => {
     const variable = occurrence[1];
-    const path = parsedPaths.has(position)
-      ? parsedPaths.get(position)
-      : pathInText(
-          markdown.charAt(occurrence.index - 1),
-          markdown.slice(occurrence.index + occurrence[0].length),
-        );
+    const { path, kind } = parsedPaths.get(position) ?? {
+      kind: "text",
+      path: pathInText(
+        markdown.charAt(occurrence.index - 1),
+        markdown.slice(occurrence.index + occurrence[0].length),
+      ),
+    };
 
     return path === undefined || !isPathVariable(variable)
       ? []
-      : [{ variable, path, line: lineAt(markdown, occurrence.index) }];
+      : [{ variable, path, line: lineAt(markdown, occurrence.index), kind }];
   });
 }
 
 /**
- * The paths a file system opens on its way to a path, one per part of it.
- * A command opens the path as written, so the folder before a ".." has to
- * exist and stay in the plugin too.
+ * The strings of YAML frontmatter, or none when it does not parse
+ * (frontmatterProblems reports that).
  */
-function pathSteps(folder: string, path: string): string[] {
+function frontmatterStrings(frontmatter: string | undefined): string[] {
+  if (frontmatter === undefined) {
+    return [];
+  }
+
+  try {
+    return yamlStrings(Bun.YAML.parse(frontmatter));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The paths a file system opens on its way to a path, one per part of it.
+ * A command opens the path as written, so each part before the last is a
+ * folder that has to exist, the one before a ".." included.
+ */
+function pathSteps(folder: string, path: string): PathStep[] {
   const parts = path.split("/").filter((part) => part !== "");
 
-  return parts.map((_, index) => join(folder, ...parts.slice(0, index + 1)));
+  return parts.map((_, index) => ({
+    path: join(folder, ...parts.slice(0, index + 1)),
+    isFolder: index < parts.length - 1 || path.endsWith("/"),
+  }));
 }
 
 /**
@@ -499,36 +614,43 @@ export function variablePathProblems(
 
   const { root } = plugin;
 
-  return variablePaths(markdown).flatMap(({ variable, path: named, line }) => {
-    if (!substitutes(path, variable)) {
-      return [];
-    }
+  return variablePaths(markdown).flatMap(
+    ({ variable, path: named, line, kind }) => {
+      if (!substitutes(path, variable)) {
+        return [];
+      }
 
-    const folder =
-      variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
-    const steps = pathSteps(folder, named);
-    const problem = (message: string): PluginProblem[] => [
-      { path, line, message: `names \${${variable}}${named}, ${message}` },
-    ];
+      const folder =
+        variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
+      // A link resolves its destination before it opens, as a URL does.
+      const stepsTo = (to: string): PathStep[] =>
+        kind === "link"
+          ? [{ path: join(folder, to), isFolder: to.endsWith("/") }]
+          : pathSteps(folder, to);
+      const steps = stepsTo(named);
+      const problem = (message: string): PluginProblem[] => [
+        { path, line, message: `names \${${variable}}${named}, ${message}` },
+      ];
 
-    if (!steps.every((step) => isInside(root, step))) {
-      return problem(`${OUTSIDE_PLUGIN}, so move the file in.`);
-    }
+      if (!steps.every((step) => isInside(root, step.path))) {
+        return problem(`${OUTSIDE_PLUGIN}, so move the file in.`);
+      }
 
-    if (!steps.every((step) => isInside(folder, step))) {
-      const fromRoot = relative(root, join(folder, named));
+      if (!steps.every((step) => isInside(folder, step.path))) {
+        const fromRoot = relative(root, join(folder, named));
 
-      return problem(
-        `which is outside the skill's folder. Name a file elsewhere in the plugin from its root, as \${CLAUDE_PLUGIN_ROOT}${fromRoot === "" ? "" : `/${fromRoot}`}${named.endsWith("/") ? "/" : ""}.`,
-      );
-    }
+        return problem(
+          `which is outside the skill's folder. Name a file elsewhere in the plugin from its root, as \${CLAUDE_PLUGIN_ROOT}${fromRoot === "" ? "" : `/${fromRoot}`}${named.endsWith("/") ? "/" : ""}.`,
+        );
+      }
 
-    const absent = pathSteps(folder, knownPart(named))
-      .map((step) => absence(plugin, step))
-      .find((reason) => reason !== undefined);
+      const absent = stepsTo(kind === "link" ? named : knownPart(named))
+        .map((step) => absence(plugin, step))
+        .find((reason) => reason !== undefined);
 
-    return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
-  });
+      return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
+    },
+  );
 }
 
 /**

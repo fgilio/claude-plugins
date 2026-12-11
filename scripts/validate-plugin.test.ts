@@ -365,28 +365,71 @@ describe("variablePaths", () => {
     ].join("\n");
 
     expect(variablePaths(markdown)).toEqual([
-      { variable: "CLAUDE_SKILL_DIR", path: "/scripts/run.sh", line: 3 },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/references/bold.md", line: 6 },
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/scripts/run.sh",
+        line: 3,
+        kind: "text",
+      },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/references/bold.md",
+        line: 6,
+        kind: "text",
+      },
       {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/references/snake_case.md",
         line: 7,
+        kind: "text",
       },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/scripts/span.ts", line: 7 },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/scripts/span.ts",
+        line: 7,
+        kind: "code",
+      },
       {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/references/my guide.md",
         line: 8,
+        kind: "link",
       },
-      { variable: "CLAUDE_SKILL_DIR", path: "/a logo.png", line: 8 },
-      { variable: "CLAUDE_SKILL_DIR", path: "/item.md", line: 10 },
-      { variable: "CLAUDE_SKILL_DIR", path: "/nested.md", line: 11 },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/scripts/block.ts", line: 14 },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/notes/comment.md", line: 17 },
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/a logo.png",
+        line: 8,
+        kind: "link",
+      },
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/item.md",
+        line: 10,
+        kind: "text",
+      },
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/nested.md",
+        line: 11,
+        kind: "text",
+      },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/scripts/block.ts",
+        line: 14,
+        kind: "code",
+      },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/notes/comment.md",
+        line: 17,
+        kind: "text",
+      },
       {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/references/unused.md",
         line: 19,
+        kind: "text",
       },
     ]);
   });
@@ -399,13 +442,15 @@ describe("variablePaths", () => {
       "No path: ${CLAUDE_PLUGIN_ROOT} alone, or `${CLAUDE_SKILL_DIR}`.",
     ].join("\n");
 
-    expect(variablePaths(markdown)).toEqual([
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/references/guide.md", line: 1 },
-      { variable: "CLAUDE_SKILL_DIR", path: "/../..", line: 1 },
-      { variable: "CLAUDE_SKILL_DIR", path: "/scripts/run.sh", line: 2 },
-      { variable: "CLAUDE_SKILL_DIR", path: "/../<name>/SKILL.md", line: 2 },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/inline.md", line: 3 },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/references/*.md", line: 3 },
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/references/guide.md", line: 1 },
+      { path: "/../..", line: 1 },
+      { path: "/scripts/run.sh", line: 2 },
+      { path: "/../<name>/SKILL.md", line: 2 },
+      { path: "/inline.md", line: 3 },
+      { path: "/references/*.md", line: 3 },
     ]);
   });
 
@@ -420,23 +465,57 @@ describe("variablePaths", () => {
       'A quote that never closes: "${CLAUDE_PLUGIN_ROOT}/references/guide.md is read to the space.',
     ].join("\n");
 
-    expect(variablePaths(markdown)).toEqual([
-      {
-        variable: "CLAUDE_SKILL_DIR",
-        path: "/scripts/render chart.sh",
-        line: 2,
-      },
-      {
-        variable: "CLAUDE_SKILL_DIR",
-        path: "/scripts/render chart.sh",
-        line: 5,
-      },
-      { variable: "CLAUDE_PLUGIN_ROOT", path: "/scripts/format.sh", line: 6 },
-      {
-        variable: "CLAUDE_PLUGIN_ROOT",
-        path: "/references/guide.md",
-        line: 7,
-      },
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/scripts/render chart.sh", line: 2 },
+      { path: "/scripts/render chart.sh", line: 5 },
+      { path: "/scripts/format.sh", line: 6 },
+      { path: "/references/guide.md", line: 7 },
+    ]);
+  });
+
+  test("reads code as a shell reads it", () => {
+    const markdown = [
+      "```bash",
+      '"${CLAUDE_PLUGIN_ROOT}/scripts"/run.sh',
+      "bun ${CLAUDE_PLUGIN_ROOT}/scripts/render\\ chart.ts --out=chart.svg",
+      'cat "${CLAUDE_PLUGIN_ROOT}/notes/\\"draft\\".md" ${CLAUDE_PLUGIN_ROOT}/\'my notes\'.md && ls',
+      "python3 -c 'open(\"${CLAUDE_PLUGIN_ROOT}/data.json\")'",
+      "# Run ${CLAUDE_PLUGIN_ROOT}/scripts/check.sh's twin.",
+      "```",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/scripts/run.sh", line: 2 },
+      { path: "/scripts/render chart.ts", line: 3 },
+      { path: '/notes/"draft".md', line: 4 },
+      { path: "/my notes.md", line: 4 },
+      { path: "/data.json", line: 5 },
+      { path: "/scripts/check.sh", line: 6 },
+    ]);
+  });
+
+  test("reads frontmatter as YAML decodes it, and as written when it does not parse", () => {
+    const decoded = [
+      "---",
+      'allowed-tools: "Bash(\\"${CLAUDE_SKILL_DIR}/scripts/run.sh\\" *)"',
+      "hooks:",
+      "  - Bash(${CLAUDE_PLUGIN_ROOT}/scripts/check.sh:*)",
+      "---",
+    ].join("\n");
+    const broken = "---\nname: [demo\nx: ${CLAUDE_PLUGIN_ROOT}/a.md\n---\n";
+
+    expect(
+      [...variablePaths(decoded), ...variablePaths(broken)].map(
+        ({ path, line }) => ({ path, line }),
+      ),
+    ).toEqual([
+      { path: "/scripts/run.sh", line: 2 },
+      { path: "/scripts/check.sh", line: 4 },
+      { path: "/a.md", line: 3 },
     ]);
   });
 });
@@ -453,12 +532,13 @@ describe("installedPlugin", () => {
     Bun.spawnSync(["git", "init", "--quiet"], { cwd: join(root, ".fleet") });
 
     try {
-      expect([...installedPlugin(root).shipped].toSorted()).toEqual([
-        "",
+      const { files, folders } = installedPlugin(root);
+
+      expect([...files].toSorted()).toEqual([
         ".gitignore",
-        "references",
         "references/guide.md",
       ]);
+      expect([...folders].toSorted()).toEqual(["", "references"]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -565,7 +645,7 @@ describe("variablePathProblems", () => {
     }
   });
 
-  test("checks each folder on the way, since a command opens the path as written", async () => {
+  test("walks a path in text or code as a command opens it, and resolves a link as a URL", async () => {
     const repository = await gitRepo(PLUGIN);
     const path = "skills/demo/SKILL.md";
 
@@ -578,6 +658,10 @@ describe("variablePathProblems", () => {
             "Read ${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md.",
             "Read ${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md.",
             "Run ${CLAUDE_SKILL_DIR}/scripts/../scripts/run.sh.",
+            "Read ${CLAUDE_PLUGIN_ROOT}/references/guide.md/../guide.md.",
+            '`cat "${CLAUDE_PLUGIN_ROOT}/references"/gone.md`',
+            "See [the guide](${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md).",
+            "See [a list](${CLAUDE_PLUGIN_ROOT}/references/list%5B1%5D.md).",
           ].join("\n"),
         ),
       ).toEqual([
@@ -592,6 +676,24 @@ describe("variablePathProblems", () => {
           line: 2,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in.",
+        },
+        {
+          path,
+          line: 4,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/../guide.md, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 5,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/gone.md, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 7,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/list[1].md, which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {
