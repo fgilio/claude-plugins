@@ -644,6 +644,12 @@ const LIST_SEPARATOR = /:|\$\{\w+:?[-+]["']?:/;
 /** Builtins whose arguments assign, such as export PATH=... */
 const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset)$/;
 
+/** Prefixes that read a NAME=value argument as an assignment, as env does. */
+const ASSIGNING_PREFIX = /^(?:.*\/)?(?:env|sudo)$/;
+
+/** A quote that opens a whole PATH-style word, as in env "PATH=...". */
+const QUOTED_ASSIGNMENT = /(?<![^\s;&|(])(["'])([A-Za-z_]*PATH\+?=)/g;
+
 /**
  * The list a PATH-style assignment the text ends in names, such as PATH.
  * The assignment counts only before the command word, or after a builtin
@@ -651,7 +657,9 @@ const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset)$/;
  */
 function assignedList(textBefore: string): string | undefined {
   const joined = textBefore.replaceAll("\\\n", "");
-  const line = joined.slice(joined.lastIndexOf("\n") + 1);
+  const written = joined.slice(joined.lastIndexOf("\n") + 1);
+  // Quote removal makes "PATH=a" read as PATH="a", for what reads arguments.
+  const line = written.replace(QUOTED_ASSIGNMENT, "$2$1");
   const assignment = PATH_LIST.exec(line);
 
   if (!assignment) {
@@ -661,9 +669,13 @@ function assignedList(textBefore: string): string | undefined {
   const words = withoutRedirections(
     commandTokens(line.slice(0, assignment.index)),
   );
+  // The shell assigns only a NAME= it reads unquoted.
+  const isQuoted =
+    written.charAt(assignment.index) !== line.charAt(assignment.index);
   const isAssignment =
     ASSIGNING_BUILTIN.test(words[0] ?? "") ||
-    commandStart(words).start === words.length;
+    (commandStart(words).start === words.length &&
+      (!isQuoted || words.some((word) => ASSIGNING_PREFIX.test(word))));
 
   return isAssignment ? assignment[1] : undefined;
 }
@@ -743,6 +755,9 @@ interface Heredoc {
 /** The quote state of an unquoted heredoc body, which expands like "...". */
 const BODY = "<<";
 
+/** The quote state inside $'...', which reads backslash escapes. */
+const ANSI_C = "$'";
+
 /** The word with its quotes and escapes taken off, as the shell reads it. */
 function withQuotesRemoved(word: string): string {
   return word.replaceAll(
@@ -820,6 +835,10 @@ function shellContextAt(text: string): ShellContext {
 
     if (quote === "'") {
       quote = char === "'" ? "" : quote;
+    } else if (quote === ANSI_C) {
+      // An escaped quote, as in $'it\'s', leaves it open.
+      index += char === "\\" ? 1 : 0;
+      quote = char === "'" ? "" : quote;
     } else if (char === "\\") {
       index++;
     } else if (
@@ -893,7 +912,12 @@ function shellContextAt(text: string): ShellContext {
     } else if (char === ")" && opened?.closer === ")") {
       ({ quote, quoteStart } = outer.pop() ?? { quote: "", quoteStart: -1 });
     } else if (char === '"' || char === "'") {
-      quote = char;
+      quote =
+        char === "'" &&
+        text.charAt(index - 1) === "$" &&
+        !isEscaped(text, index - 1)
+          ? ANSI_C
+          : char;
       quoteStart = index;
     } else if (
       char === "#" &&
@@ -915,9 +939,11 @@ function shellContextAt(text: string): ShellContext {
     return { ...prose, expands: true };
   }
 
+  // $'...' reads as '...', its escapes as written.
+  const openQuote = quote === ANSI_C ? "'" : quote;
   // Inside ${ }, the quote around the expansion still holds. In a heredoc
   // body, the word reads unquoted.
-  let quoteAround = quote;
+  let quoteAround = openQuote;
 
   for (const opened of outer.toReversed()) {
     if (quoteAround !== "" || opened.closer !== "}") {
@@ -929,9 +955,9 @@ function shellContextAt(text: string): ShellContext {
 
   return {
     quote: quoteAround === BODY ? "" : quoteAround,
-    openQuote: quote,
+    openQuote,
     isProse: false,
-    expands: quote !== "'",
+    expands: openQuote !== "'",
     closers: outer.map(({ closer }) => closer),
     quoteOutside: outer.at(-1)?.quote ?? "",
     quoteStart,
@@ -950,7 +976,7 @@ const COMMAND_PREFIX =
  * that ends a command.
  */
 const SHELL_TOKEN =
-  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:[^\s'"\\;&|()`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|()`\n]/g;
+  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:\$'(?:[^'\\]|\\[^])*'|[^\s'"\\;&|()`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|()`\n]/g;
 const COMMAND_END = /^[;&|()`\n]$/;
 const REDIRECTION = /^\d*[<>&]/;
 
@@ -1044,7 +1070,7 @@ function nestedScript(
       : wordValue(`${textBefore.slice(partStart)}$`).slice(0, -1);
 
   return {
-    textBefore: `${joinedValue}${partBefore}`,
+    textBefore: `${joinedValue}${partBefore}`.replace(ENV_SPLIT_FLAG, ""),
     after: wordValue(partStart === -1 ? after : `${openQuote}${after}`),
   };
 }
@@ -1842,10 +1868,10 @@ function commandHookPassages(hook: unknown): Passage[] {
   const script = execFormScript(command, args);
 
   return [command, ...args.filter((arg) => typeof arg === "string")].map(
-    (text, index): Passage => ({
-      text,
-      kind: index > 0 && text === script ? "shell" : "literal",
-    }),
+    (text, index): Passage =>
+      index > 0 && text === script
+        ? { text: text.replace(ENV_SPLIT_FLAG, ""), kind: "shell" }
+        : { text, kind: "literal" },
   );
 }
 
@@ -1867,6 +1893,9 @@ const PREFIX_OPTION_WITH_VALUE = new Map([
 /** The env option whose value env splits into a command line of its own. */
 const ENV_SPLIT_STRING = /^(?:-S|--split-string)$/;
 const ENV_SPLIT_STRING_ATTACHED = /^(?:-S.|--split-string=)/;
+
+/** The flag before a command line env -S splits, as written attached to it. */
+const ENV_SPLIT_FLAG = /^(?:-S|--split-string=)/;
 
 /**
  * Where the command after any prefixes such as env -u NAME starts, or the
@@ -2022,7 +2051,17 @@ function frontmatterPassages(
         yamlStrings(value, field, fields).flatMap(({ text, key, holder }) => {
           const kind = frontmatterKind(field, key, holder, text);
 
-          return kind === undefined ? [] : [{ text, kind }];
+          if (kind === undefined) {
+            return [];
+          }
+
+          // An exec-form script may be a command line env -S splits.
+          return [
+            {
+              text: kind === "shell" ? text.replace(ENV_SPLIT_FLAG, "") : text,
+              kind,
+            },
+          ];
         }),
       )
     : yamlStrings(fields, "", undefined).map(({ text }) => ({

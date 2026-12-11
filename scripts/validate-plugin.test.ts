@@ -735,6 +735,10 @@ describe("variablePaths", () => {
       'CDPATH="${CLAUDE_PLUGIN_ROOT}/cd-folder"',
       "env PATH=/usr/bin:${CLAUDE_PLUGIN_ROOT}/env-bin make",
       'env -u HOME PATH="${CLAUDE_PLUGIN_ROOT}/unset-bin:/usr/bin" make',
+      'env "PATH=${CLAUDE_PLUGIN_ROOT}/quoted-env-bin:$PATH" make',
+      "sudo 'PATH=${CLAUDE_PLUGIN_ROOT}/quoted-sudo-bin' make",
+      "export 'PATH=${CLAUDE_PLUGIN_ROOT}/quoted-export-bin'",
+      '"PATH=${CLAUDE_PLUGIN_ROOT}/notes/lone.md" ls',
       `sh -c 'cat "'"\${CLAUDE_PLUGIN_ROOT}"'/notes/spliced.md"'`,
       'cat "${FILE:-"${CLAUDE_PLUGIN_ROOT}/notes/default.md"}" "another.md"',
       'cat "${FILE:-${CLAUDE_PLUGIN_ROOT}/notes/plain-default.md}" "another.md"',
@@ -796,14 +800,18 @@ describe("variablePaths", () => {
       { path: "/cd-folder/", line: 76 },
       { path: "/env-bin/", line: 77 },
       { path: "/unset-bin/", line: 78 },
-      { path: "/notes/spliced.md", line: 79 },
-      { path: "/notes/default.md", line: 80 },
-      { path: "/notes/plain-default.md", line: 81 },
-      { path: "/notes/found.md", line: 86 },
-      { path: "/notes/prompted.md,old", line: 87 },
-      { path: "/notes/pct.md", line: 88 },
-      { path: "/scripts/run.sh", line: 89 },
-      { path: "/notes/my guide.md", line: 90 },
+      { path: "/quoted-env-bin/", line: 79 },
+      { path: "/quoted-sudo-bin/", line: 80 },
+      { path: "/quoted-export-bin/", line: 81 },
+      { path: "/notes/lone.md", line: 82 },
+      { path: "/notes/spliced.md", line: 83 },
+      { path: "/notes/default.md", line: 84 },
+      { path: "/notes/plain-default.md", line: 85 },
+      { path: "/notes/found.md", line: 90 },
+      { path: "/notes/prompted.md,old", line: 91 },
+      { path: "/notes/pct.md", line: 92 },
+      { path: "/scripts/run.sh", line: 93 },
+      { path: "/notes/my guide.md", line: 94 },
     ]);
   });
 
@@ -1002,6 +1010,9 @@ describe("variablePaths", () => {
       "        - type: command",
       "          command: sh",
       "          args: *shared",
+      "        - type: command",
+      "          command: env",
+      "          args: [\"-Ssh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/split-fm.md'\"]",
       "---",
     ].join("\n");
 
@@ -1014,6 +1025,7 @@ describe("variablePaths", () => {
       { path: "/notes/script file.md", kind: "shell" },
       { path: '/notes/shared file.md"', kind: "literal" },
       { path: "/notes/shared file.md", kind: "shell" },
+      { path: "/notes/split-fm.md", kind: "shell" },
     ]);
   });
 
@@ -1341,6 +1353,10 @@ describe("hookCommandPaths", () => {
               String.raw`> /dev/null sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/redirected.sh"'`,
               String.raw`2>&1 sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/both.sh"'`,
               String.raw`case prod in prod) sh -c 'test -f "$CLAUDE_PLUGIN_ROOT/scripts/cased.sh"';; esac`,
+              String.raw`printf $'it\'s ready\n'; cat "$CLAUDE_PLUGIN_ROOT/scripts/after-ansi.sh"`,
+              String.raw`printf $'it\'s' && LABEL='x' sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/ansi-then-c.sh'`,
+              String.raw`echo \$'it\'s "$CLAUDE_PLUGIN_ROOT/scripts/escaped-ansi.sh"`,
+              String.raw`env --split-string="sh -c 'cat \$CLAUDE_PLUGIN_ROOT/scripts/split.sh'"`,
             ].map(commandHook),
           },
         ],
@@ -1358,6 +1374,10 @@ describe("hookCommandPaths", () => {
       "/scripts/redirected.sh",
       "/scripts/both.sh",
       "/scripts/cased.sh",
+      "/scripts/after-ansi.sh",
+      "/scripts/ansi-then-c.sh",
+      "/scripts/escaped-ansi.sh",
+      "/scripts/split.sh",
     ]);
   });
 
@@ -1427,6 +1447,11 @@ describe("hookCommandPaths", () => {
                 args: [
                   '--split-string=cat "${CLAUDE_PLUGIN_ROOT}/notes/split-eq.md"',
                 ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: ["-Ssh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/split-sh.md'"],
               },
               {
                 type: "command",
@@ -1550,6 +1575,11 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/split-eq.md",
         knownPath: "/notes/split-eq.md",
+        kind: "shell",
+      },
+      {
+        path: "/notes/split-sh.md",
+        knownPath: "/notes/split-sh.md",
         kind: "shell",
       },
       { path: "/bin/", knownPath: "/bin/", kind: "literal" },
