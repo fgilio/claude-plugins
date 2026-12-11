@@ -430,6 +430,8 @@ describe("variablePaths", () => {
       "<!-- ${CLAUDE_PLUGIN_ROOT}/notes/comment.md -->",
       "",
       "[unused]: ${CLAUDE_PLUGIN_ROOT}/references/unused.md",
+      "[query]: https://example.com/?q=${CLAUDE_PLUGIN_ROOT}/example",
+      "[angle]: <${CLAUDE_PLUGIN_ROOT}/references/my%20guide.md> 'Title'",
     ].join("\n");
 
     expect(
@@ -504,7 +506,13 @@ describe("variablePaths", () => {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/references/unused.md",
         line: 19,
-        kind: "text",
+        kind: "link",
+      },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/references/my guide.md",
+        line: 21,
+        kind: "link",
       },
     ]);
   });
@@ -621,6 +629,11 @@ describe("variablePaths", () => {
       'read -r topic <<< "$INPUT"',
       "cat ${CLAUDE_PLUGIN_ROOT}/READ\\ME.md",
       'cat "${CONFIG:-"${CLAUDE_PLUGIN_ROOT}/docs/my guide.md"}"',
+      "(( mask << 1 )) && echo $((1 << 2))",
+      "cat ${CLAUDE_PLUGIN_ROOT}/docs/User\\ Guide.md",
+      "x=$(cat a # Read ${CLAUDE_PLUGIN_ROOT}/notes/in.md.",
+      ")",
+      'cat ${REPORT:-${CLAUDE_PLUGIN_ROOT}/"report-{draft}.md"}',
       "```",
     ].join("\n");
 
@@ -634,6 +647,9 @@ describe("variablePaths", () => {
       { path: "/later file.md", line: 12 },
       { path: "/README.md", line: 14 },
       { path: "/docs/my guide.md", line: 15 },
+      { path: "/docs/User Guide.md", line: 17 },
+      { path: "/notes/in.md", line: 18 },
+      { path: "/report-{draft}.md", line: 20 },
     ]);
   });
 
@@ -695,6 +711,10 @@ describe("variablePaths", () => {
       "  - Bash(cat ${CLAUDE_SKILL_DIR}/notes\\ draft.md)",
       "hooks:",
       "  - Bash(${CLAUDE_PLUGIN_ROOT}/scripts/check.sh:*)",
+      "  - PreToolUse:",
+      "      - hooks:",
+      "          - type: command",
+      "            command: ${CLAUDE_PLUGIN_ROOT}/scripts/build\\ index.sh --all",
       "---",
     ].join("\n");
     const broken = "---\nname: [demo\nx: ${CLAUDE_PLUGIN_ROOT}/a.md\n---\n";
@@ -707,6 +727,7 @@ describe("variablePaths", () => {
       { path: "/scripts/run.sh", line: 3 },
       { path: "/notes draft.md", line: 4 },
       { path: "/scripts/check.sh", line: 6 },
+      { path: "/scripts/build index.sh", line: 10 },
       { path: "/a.md", line: 3 },
     ]);
   });
@@ -756,6 +777,31 @@ describe("installedPlugin", () => {
 
     try {
       expect([...installedPlugin(root).files]).toEqual(["notes"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("validatePlugin under a link", () => {
+  test("reads no file through a folder since replaced by a link", async () => {
+    const root = await gitRepo({
+      "docs/guide.md": "[a](gone.md)\n",
+      "other/guide.md": "",
+    });
+
+    Bun.spawnSync(["git", "add", "."], { cwd: root });
+    await rm(join(root, "docs"), { recursive: true });
+    await symlink("other", join(root, "docs"));
+    await Bun.write(join(root, "other/guide.md"), "[a](../gone.md)\n");
+
+    try {
+      const plugin = installedPlugin(root);
+
+      expect([...plugin.files]).toEqual(["docs", "other/guide.md"]);
+      expect(
+        (await validatePlugin(root)).problems.map(({ path }) => path),
+      ).toEqual(["docs", "other/guide.md"]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

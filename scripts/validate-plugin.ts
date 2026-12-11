@@ -279,6 +279,18 @@ export function installedPlugin(root: string): InstalledPlugin {
   const links = new Set<string>();
 
   for (const file of pathsGitWouldCommit(root, ["."])) {
+    const ancestors: string[] = [];
+
+    for (let folder = dirname(file); folder !== "."; folder = dirname(folder)) {
+      ancestors.push(folder);
+    }
+
+    // git still lists the files of a folder since replaced by a link, which
+    // symbolicLinkProblems reports. They open through the link.
+    if (ancestors.some((folder) => links.has(folder))) {
+      continue;
+    }
+
     // lstat keeps a link to nothing, which symbolicLinkProblems reports.
     const entry = entryAt(join(root, file));
 
@@ -293,9 +305,7 @@ export function installedPlugin(root: string): InstalledPlugin {
       links.add(file);
     }
 
-    for (let folder = dirname(file); folder !== "."; folder = dirname(folder)) {
-      folders.add(folder);
-    }
+    ancestors.forEach((folder) => folders.add(folder));
   }
 
   return { root, files, folders, links };
@@ -510,8 +520,10 @@ function pathInDestination(
 
 /** Where shell text leaves off. */
 interface ShellContext {
-  /** The quote left open, or "". */
+  /** The quote that holds where the text ends, the one around a ${ } included. */
   quote: string;
+  /** The quote left open by the text itself, or "". */
+  openQuote: string;
   /** Whether the text ends in a comment or a heredoc body, which read as prose. */
   isProse: boolean;
   /** What closes each open substitution, group or ${ }, innermost last. */
@@ -559,7 +571,7 @@ function heredocBodiesEnd(
  * in a quote context of its own, even inside double quotes.
  */
 function shellContextAt(text: string): ShellContext {
-  const prose = { quote: "", isProse: true, closers: [] };
+  const prose = { quote: "", openQuote: "", isProse: true, closers: [] };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
   const outer: { closer: string; quote: string }[] = [];
@@ -574,6 +586,18 @@ function shellContextAt(text: string): ShellContext {
       quote = char === "'" ? "" : quote;
     } else if (char === "\\") {
       index++;
+    } else if (
+      text.startsWith("$((", index) ||
+      (quote === "" && text.startsWith("((", index))
+    ) {
+      // Arithmetic, where << shifts bits.
+      const end = text.indexOf("))", index);
+
+      if (end === -1) {
+        break;
+      }
+
+      index = end + 1;
     } else if (char === "$" && text.charAt(index + 1) === "(") {
       outer.push({ closer: ")", quote });
       quote = "";
@@ -620,7 +644,7 @@ function shellContextAt(text: string): ShellContext {
       quote = char;
     } else if (
       char === "#" &&
-      outer.length === 0 &&
+      opened?.closer !== "}" &&
       /^\s?$/.test(text.charAt(index - 1))
     ) {
       const lineEnd = text.indexOf("\n", index);
@@ -646,6 +670,7 @@ function shellContextAt(text: string): ShellContext {
 
   return {
     quote: quoteAround,
+    openQuote: quote,
     isProse: false,
     closers: outer.map(({ closer }) => closer),
   };
@@ -655,14 +680,25 @@ function shellContextAt(text: string): ShellContext {
  * The text without the brace that closes the ${ } it starts inside, so the
  * word goes on past a default, as in ${DIR:-<root>/scripts}/run.sh.
  */
-function withoutClosingBrace(text: string): string {
+function withoutClosingBrace(text: string, openQuote: string): string {
   let depth = 0;
+  let quote = openQuote;
 
   for (let index = 0; index < text.length; index++) {
-    if (text.startsWith("${", index)) {
+    const char = text.charAt(index);
+
+    if (quote === "'") {
+      quote = char === "'" ? "" : quote;
+    } else if (char === "\\") {
+      index++;
+    } else if (quote === '"') {
+      quote = char === '"' ? "" : quote;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else if (text.startsWith("${", index)) {
       depth++;
       index++;
-    } else if (text.charAt(index) === "}") {
+    } else if (char === "}") {
       if (depth === 0) {
         return `${text.slice(0, index)}${text.slice(index + 1)}`;
       }
@@ -780,7 +816,7 @@ function pathInCode(
     context.closers.length -
     (context.closers.findLastIndex((closer) => closer !== "}") + 1);
   const joined = Array.from({ length: expansions }).reduce<string>(
-    (text) => withoutClosingBrace(text),
+    (text) => withoutClosingBrace(text, context.openQuote),
     after.replaceAll("\\\n", ""),
   );
   // In a shell block, a backtick opens a command substitution unless it
@@ -811,12 +847,17 @@ const PATH_READERS: Record<
 };
 
 /**
- * Each string in a YAML value, nested ones included. An alias shares the
- * object it names, so each object is read once, a cycle included.
+ * Each string in a YAML value, nested ones included, with the key it sits
+ * under. An alias shares the object it names, so each object is read once,
+ * a cycle included.
  */
-function yamlStrings(value: unknown, seen = new Set<object>()): string[] {
+function yamlStrings(
+  value: unknown,
+  key: string,
+  seen = new Set<object>(),
+): { text: string; key: string }[] {
   if (typeof value === "string") {
-    return [value];
+    return [{ text: value, key }];
   }
 
   if (typeof value !== "object" || value === null || seen.has(value)) {
@@ -825,9 +866,11 @@ function yamlStrings(value: unknown, seen = new Set<object>()): string[] {
 
   seen.add(value);
 
-  const items: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  const entries: [string, unknown][] = Array.isArray(value)
+    ? value.map((item: unknown) => [key, item])
+    : Object.entries(value);
 
-  return items.flatMap((item) => yamlStrings(item, seen));
+  return entries.flatMap(([itemKey, item]) => yamlStrings(item, itemKey, seen));
 }
 
 const onItsOwnLines = (children: string) => `\n${children}\n`;
@@ -902,6 +945,32 @@ function logicalLineStart(text: string, index: number): number {
  * report back to the source. Text they drop (an unused link definition,
  * frontmatter that does not parse) is read as written.
  */
+/** A link reference definition, up to where its destination starts. */
+const REFERENCE_DEFINITION = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*(<?)/;
+
+/**
+ * The path a variable the parser drops names, such as one in a link
+ * definition no link uses, read from the raw line.
+ */
+function unparsedPath(
+  lineBefore: string,
+  after: string,
+): { named: NamedPath | undefined; kind: PathKind } {
+  const definition = REFERENCE_DEFINITION.exec(lineBefore);
+
+  if (definition === null) {
+    return { named: pathInText(lineBefore, after), kind: "text" };
+  }
+
+  const [opening, angle] = definition;
+  const destination = after.split(angle === "<" ? ">" : /\s/)[0] ?? "";
+
+  return {
+    named: pathInDestination(lineBefore.slice(opening.length), destination),
+    kind: "link",
+  };
+}
+
 export function variablePaths(markdown: string): VariablePath[] {
   const occurrences = [...markdown.matchAll(PATH_VARIABLE)];
 
@@ -955,16 +1024,15 @@ export function variablePaths(markdown: string): VariablePath[] {
 
   return occurrences.flatMap((occurrence, position) => {
     const variable = occurrence[1];
-    const { named, kind } = parsedPaths.get(position) ?? {
-      kind: "text",
-      named: pathInText(
+    const { named, kind } =
+      parsedPaths.get(position) ??
+      unparsedPath(
         markdown.slice(
           markdown.lastIndexOf("\n", occurrence.index) + 1,
           occurrence.index,
         ),
         markdown.slice(occurrence.index + occurrence[0].length),
-      ),
-    };
+      );
 
     return named === undefined || !isPathVariable(variable)
       ? []
@@ -982,7 +1050,8 @@ export function variablePaths(markdown: string): VariablePath[] {
 /**
  * The strings of YAML frontmatter, each with how to read it, or none when
  * it does not parse (frontmatterProblems reports that). An allowed-tools
- * rule holds a command, so it reads as code.
+ * rule holds a command, so it reads as code, and a shell runs a hook's
+ * command.
  */
 function frontmatterPassages(frontmatter: string | undefined): Passage[] {
   if (frontmatter === undefined) {
@@ -998,13 +1067,21 @@ function frontmatterPassages(frontmatter: string | undefined): Passage[] {
   }
 
   return isRecord(fields)
-    ? Object.entries(fields).flatMap(([key, value]) =>
-        yamlStrings(value).map((text) => ({
+    ? Object.entries(fields).flatMap(([field, value]) =>
+        yamlStrings(value, field).map(({ text, key }) => ({
           text,
-          kind: key === "allowed-tools" ? ("code" as const) : ("text" as const),
+          kind: frontmatterKind(field, key),
         })),
       )
-    : yamlStrings(fields).map((text) => ({ text, kind: "text" as const }));
+    : yamlStrings(fields, "").map(({ text }) => ({ text, kind: "text" }));
+}
+
+function frontmatterKind(field: string, key: string): PathKind {
+  if (field === "allowed-tools") {
+    return "code";
+  }
+
+  return field === "hooks" && key === "command" ? "shell" : "text";
 }
 
 /**
@@ -1322,10 +1399,10 @@ export async function validatePlugin(root: string): Promise<{
   problems: PluginProblem[];
 }> {
   const plugin = installedPlugin(root);
-  // symbolicLinkProblems reports a link, so its target is never read.
+  // symbolicLinkProblems reports a link, so nothing is read through one.
   const filesToRead = (pathspec: string) =>
     filesGitWouldCommit(root, [pathspec]).filter(
-      (path) => !plugin.links.has(path),
+      (path) => plugin.files.has(path) && !plugin.links.has(path),
     );
   const markdownPaths = filesToRead("*.md");
   const hooksPaths = filesToRead("hooks/hooks.json");
