@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 
 import { captureOutput, gitRepo } from "./test-support";
 import {
@@ -10,6 +11,7 @@ import {
   linkTargets,
   main,
   missingLinkTargets,
+  outsideLinkTargets,
   validatePlugin,
 } from "./validate-plugin";
 
@@ -213,6 +215,33 @@ describe("missingLinkTargets", () => {
       ]);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("outsideLinkTargets", () => {
+  test("returns relative targets that leave the repository, directly or through a symlink", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "fleet-outside-"));
+    await writeFile(join(outside, "shared.md"), "");
+    const root = await gitRepo({ "README.md": "", "docs/guide.md": "" });
+    await symlink(join(outside, "shared.md"), join(root, "docs/shared.md"));
+
+    try {
+      const markdown = [
+        "[ok](../README.md) [ok](/README.md) [ok](guide.md)",
+        "[leaves](../../acme-books/README.md) [symlink](shared.md)",
+        `[comes back](../../${basename(root)}/README.md)`,
+      ].join("\n");
+
+      expect(outsideLinkTargets(root, "docs/guide.md", markdown)).toEqual([
+        { target: "../../acme-books/README.md", line: 2 },
+        { target: "shared.md", line: 2 },
+        { target: `../../${basename(root)}/README.md`, line: 3 },
+      ]);
+      expect(missingLinkTargets(root, "docs/guide.md", markdown)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
     }
   });
 });
