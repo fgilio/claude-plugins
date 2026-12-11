@@ -419,6 +419,14 @@ describe("linkProblems", () => {
 });
 
 describe("variablePaths", () => {
+  test("reads a PATH-style assignment in inline code as a list of folders", () => {
+    expect(
+      variablePaths(
+        'Run `PATH="${CLAUDE_PLUGIN_ROOT}/scripts:/usr/bin" my-tool` first.',
+      ).map(({ path, kind }) => ({ path, kind })),
+    ).toEqual([{ path: "/scripts/", kind: "code" }]);
+  });
+
   test("parses frontmatter once when no value decodes to a variable, whatever its escapes", () => {
     const markdown = `---\ndescription: "${String.raw`\x41`.repeat(20_000)}"\n---\nBody`;
     const started = performance.now();
@@ -721,6 +729,8 @@ describe("variablePaths", () => {
       "env PATH=/usr/bin:${CLAUDE_PLUGIN_ROOT}/env-bin make",
       'env -u HOME PATH="${CLAUDE_PLUGIN_ROOT}/unset-bin:/usr/bin" make',
       `sh -c 'cat "'"\${CLAUDE_PLUGIN_ROOT}"'/notes/spliced.md"'`,
+      'cat "${FILE:-"${CLAUDE_PLUGIN_ROOT}/notes/default.md"}" "another.md"',
+      'cat "${FILE:-${CLAUDE_PLUGIN_ROOT}/notes/plain-default.md}" "another.md"',
       "```",
       "```console",
       "$ echo 'start'",
@@ -779,10 +789,12 @@ describe("variablePaths", () => {
       { path: "/env-bin/", line: 77 },
       { path: "/unset-bin/", line: 78 },
       { path: "/notes/spliced.md", line: 79 },
-      { path: "/notes/found.md", line: 84 },
-      { path: "/notes/prompted.md,old", line: 85 },
-      { path: "/notes/pct.md", line: 86 },
-      { path: "/scripts/run.sh", line: 87 },
+      { path: "/notes/default.md", line: 80 },
+      { path: "/notes/plain-default.md", line: 81 },
+      { path: "/notes/found.md", line: 86 },
+      { path: "/notes/prompted.md,old", line: 87 },
+      { path: "/notes/pct.md", line: 88 },
+      { path: "/scripts/run.sh", line: 89 },
     ]);
   });
 
@@ -1235,6 +1247,7 @@ describe("hookCommandPaths", () => {
               String.raw`env LABEL='release notes' sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/labeled.sh"'`,
               String.raw`> /dev/null sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/redirected.sh"'`,
               String.raw`2>&1 sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/both.sh"'`,
+              String.raw`case prod in prod) sh -c 'test -f "$CLAUDE_PLUGIN_ROOT/scripts/cased.sh"';; esac`,
             ].map(commandHook),
           },
         ],
@@ -1251,6 +1264,7 @@ describe("hookCommandPaths", () => {
       "/scripts/labeled.sh",
       "/scripts/redirected.sh",
       "/scripts/both.sh",
+      "/scripts/cased.sh",
     ]);
   });
 

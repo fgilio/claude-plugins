@@ -924,8 +924,8 @@ const COMMAND_PREFIX =
  * that ends a command.
  */
 const SHELL_TOKEN =
-  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:[^\s'"\\;&|(`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|(`\n]/g;
-const COMMAND_END = /^[;&|(`\n]$/;
+  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:[^\s'"\\;&|()`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|()`\n]/g;
+const COMMAND_END = /^[;&|()`\n]$/;
 const REDIRECTION = /^\d*[<>&]/;
 
 /**
@@ -1055,9 +1055,15 @@ function withContinuationsJoined(text: string, quote: string): string {
 
 /**
  * The text without the brace that closes the ${ } it starts inside, so the
- * word goes on past a default, as in ${DIR:-<root>/scripts}/run.sh.
+ * word goes on past a default, as in ${DIR:-<root>/scripts}/run.sh. The
+ * quote given takes the brace's place, so a word read from inside a quote
+ * in the default goes on inside the quote around the ${ }.
  */
-function withoutClosingBrace(text: string, openQuote: string): string {
+function withoutClosingBrace(
+  text: string,
+  openQuote: string,
+  quoteOutside = "",
+): string {
   let depth = 0;
   let quote = openQuote;
 
@@ -1077,7 +1083,7 @@ function withoutClosingBrace(text: string, openQuote: string): string {
       index++;
     } else if (char === "}") {
       if (depth === 0) {
-        return `${text.slice(0, index)}${text.slice(index + 1)}`;
+        return `${text.slice(0, index)}${quoteOutside}${text.slice(index + 1)}`;
       }
 
       depth--;
@@ -1202,7 +1208,7 @@ function pathInCode(
       : context.quote;
   // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
-  const list = kind === "shell" ? assignedList(textBefore) : undefined;
+  const list = assignedList(textBefore);
   const listed =
     list === undefined ? undefined : after.split(LIST_SEPARATOR)[0];
   const element =
@@ -1213,8 +1219,11 @@ function pathInCode(
   const expansions =
     context.closers.length -
     (context.closers.findLastIndex((closer) => closer !== "}") + 1);
+  // A quote opened in a default, as in "${FILE:-"<path>"}", closes before
+  // the brace, where the quote around the ${ } holds again.
+  const quoteAfterBrace = context.openQuote === "" ? "" : context.quoteOutside;
   const joined = Array.from({ length: expansions }).reduce<string>(
-    (text) => withoutClosingBrace(text, context.openQuote),
+    (text) => withoutClosingBrace(text, context.openQuote, quoteAfterBrace),
     withContinuationsJoined(element, context.openQuote),
   );
   // In a shell block, a backtick opens a command substitution unless it
