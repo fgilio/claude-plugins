@@ -678,6 +678,8 @@ describe("variablePaths", () => {
       "kept.md'",
       'cat "${CLAUDE_PLUGIN_ROOT}/notes/double\\',
       'joined.md"',
+      'PATH="${CLAUDE_PLUGIN_ROOT}/bin:/usr/bin" tool',
+      "export PATH=$HOME/x:${CLAUDE_PLUGIN_ROOT}/sbin:$PATH",
       "```",
       "```console",
       "$ echo 'start'",
@@ -715,14 +717,16 @@ describe("variablePaths", () => {
       { path: "/notes/four.md", line: 42 },
       { path: "/notes/single", line: 44 },
       { path: "/notes/doublejoined.md", line: 46 },
-      { path: "/notes/found.md", line: 52 },
-      { path: "/notes/prompted.md,old", line: 53 },
-      { path: "/notes/pct.md", line: 54 },
-      { path: "/scripts/run.sh", line: 55 },
+      { path: "/bin", line: 48 },
+      { path: "/sbin", line: 49 },
+      { path: "/notes/found.md", line: 54 },
+      { path: "/notes/prompted.md,old", line: 55 },
+      { path: "/notes/pct.md", line: 56 },
+      { path: "/scripts/run.sh", line: 57 },
     ]);
   });
 
-  test("ends a <<- heredoc at a tab-indented delimiter, as written or as the parser expands it", () => {
+  test("ends a <<- heredoc only at a delimiter the source indents with tabs", () => {
     const spaces = [
       "```bash",
       "cat <<-EOF",
@@ -732,20 +736,26 @@ describe("variablePaths", () => {
       "```",
     ].join("\n");
     const indentedByTab = [
+      "\tcat <<-EOF",
+      "\t\tEOF",
+      "\tcat ${CLAUDE_PLUGIN_ROOT}/notes/in\\ dented.md",
+    ].join("\n");
+    const afterIndented = [
       "\tAn indented code block",
       "",
       "```bash",
       "cat <<-EOF",
+      "    EOF",
+      "It's ${CLAUDE_PLUGIN_ROOT}/notes/shifted.md,",
       "\tEOF",
-      "cat ${CLAUDE_PLUGIN_ROOT}/after.md,old",
       "```",
     ].join("\n");
 
     expect(
-      [...variablePaths(spaces), ...variablePaths(indentedByTab)].map(
-        ({ path }) => path,
+      [spaces, indentedByTab, afterIndented].flatMap((markdown) =>
+        variablePaths(markdown).map(({ path }) => path),
       ),
-    ).toEqual(["/notes/four.md", "/after.md,old"]);
+    ).toEqual(["/notes/four.md", "/notes/in dented.md", "/notes/shifted.md"]);
   });
 
   test("reads a span Claude Code runs as a shell reads it", () => {
@@ -905,6 +915,12 @@ describe("variablePaths", () => {
       "          args:",
       "            - -c",
       "            - 'cat \"${CLAUDE_PLUGIN_ROOT}/notes/script file.md\"'",
+      "        - type: command",
+      "          command: echo",
+      "          args: &shared [-c, 'cat \"${CLAUDE_PLUGIN_ROOT}/notes/shared file.md\"']",
+      "        - type: command",
+      "          command: sh",
+      "          args: *shared",
       "---",
     ].join("\n");
 
@@ -915,6 +931,8 @@ describe("variablePaths", () => {
       { path: "/notes/a b.md,old", kind: "literal" },
       { path: "/notes/shell file.md", kind: "shell" },
       { path: "/notes/script file.md", kind: "shell" },
+      { path: '/notes/shared file.md"', kind: "literal" },
+      { path: "/notes/shared file.md", kind: "shell" },
     ]);
   });
 
@@ -1139,6 +1157,34 @@ describe("hookCommandPaths", () => {
                 command: "python3",
                 args: ["-c", "${CLAUDE_PLUGIN_ROOT}/notes/py thon.md"],
               },
+              {
+                type: "command",
+                command: "bash",
+                args: [
+                  "-o",
+                  "pipefail",
+                  "-c",
+                  'cat "${CLAUDE_PLUGIN_ROOT}/notes/opt file.md" more',
+                ],
+              },
+              {
+                type: "command",
+                command: "bash",
+                args: [
+                  "run.sh",
+                  "-c",
+                  "${CLAUDE_PLUGIN_ROOT}/notes/operand file.md",
+                ],
+              },
+              {
+                type: "command",
+                command: "bash",
+                args: [
+                  "--",
+                  "-c",
+                  "${CLAUDE_PLUGIN_ROOT}/notes/dashes file.md",
+                ],
+              },
             ],
           },
         ],
@@ -1178,6 +1224,21 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/py thon.md",
         knownPath: "/notes/py thon.md",
+        kind: "literal",
+      },
+      {
+        path: "/notes/opt file.md",
+        knownPath: "/notes/opt file.md",
+        kind: "shell",
+      },
+      {
+        path: "/notes/operand file.md",
+        knownPath: "/notes/operand file.md",
+        kind: "literal",
+      },
+      {
+        path: "/notes/dashes file.md",
+        knownPath: "/notes/dashes file.md",
         kind: "literal",
       },
     ]);
