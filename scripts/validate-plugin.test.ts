@@ -422,9 +422,12 @@ describe("variablePaths", () => {
   test("reads a PATH-style assignment in inline code as a list of folders", () => {
     expect(
       variablePaths(
-        'Run `PATH="${CLAUDE_PLUGIN_ROOT}/scripts:/usr/bin" my-tool` first.',
+        'Run `PATH="${CLAUDE_PLUGIN_ROOT}/scripts:/usr/bin" my-tool` or `if export PATH="${CLAUDE_PLUGIN_ROOT}/if-bin:/usr/bin"; then :; fi`.',
       ).map(({ path, kind }) => ({ path, kind })),
-    ).toEqual([{ path: "/scripts/", kind: "code" }]);
+    ).toEqual([
+      { path: "/scripts/", kind: "code" },
+      { path: "/if-bin/", kind: "code" },
+    ]);
   });
 
   test("tries only the frontmatter escapes inside a variable's spelling", () => {
@@ -1013,6 +1016,9 @@ describe("variablePaths", () => {
       "        - type: command",
       "          command: env",
       "          args: [\"-Ssh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/split-fm.md'\"]",
+      "        - type: command",
+      "          command: env",
+      '          args: ["PATH=${CLAUDE_PLUGIN_ROOT}/fm-bin:/usr/bin", tool]',
       "---",
     ].join("\n");
 
@@ -1026,6 +1032,7 @@ describe("variablePaths", () => {
       { path: '/notes/shared file.md"', kind: "literal" },
       { path: "/notes/shared file.md", kind: "shell" },
       { path: "/notes/split-fm.md", kind: "shell" },
+      { path: "/fm-bin/", kind: "assignment" },
     ]);
   });
 
@@ -1252,6 +1259,35 @@ describe("hookPathProblems", () => {
 });
 
 describe("hookCommandPaths", () => {
+  test("reads a $'...' string as Bash decodes it, a heredoc delimiter included", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              "cat \"${CLAUDE_PLUGIN_ROOT}/notes/\"$'suffix.md'",
+              "cat $CLAUDE_PLUGIN_ROOT/notes/plain$'-suffix.md'",
+              String.raw`cat "$CLAUDE_PLUGIN_ROOT/notes/"$'_\x41_\101_\501_\u0042_\U00000043_\ca_\c?_\t_\q_\'_\\_\x_\U00110000_\e_\?_\"_\a_\b_\f_\n_\r_\v_\E_.md'`,
+              [
+                String.raw`cat <<$'E\'F'`,
+                "See ${CLAUDE_PLUGIN_ROOT}/notes/body.md",
+                "E'F",
+                'cat "${CLAUDE_PLUGIN_ROOT}/notes/after-body.md"',
+              ].join("\n"),
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/notes/suffix.md",
+      "/notes/plain-suffix.md",
+      "/notes/_A_A_A_B_C_\x01_\x7f_\t_\\q_'_\\_\\x_\\U00110000_\x1b_?_\"_\x07_\b_\f_\n_\r_\v_\x1b_.md",
+      "/notes/after-body.md",
+    ]);
+  });
+
   test("reads a braced variable in a shell-form hook only where its shell expands it", () => {
     const json = JSON.stringify({
       hooks: {
@@ -1464,6 +1500,21 @@ describe("hookCommandPaths", () => {
               },
               {
                 type: "command",
+                command: "printf",
+                args: ["%s", "PATH=${CLAUDE_PLUGIN_ROOT}/README.md"],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: ["-C", "${CLAUDE_PLUGIN_ROOT}/work", "tool"],
+              },
+              {
+                type: "command",
+                command: "nohup",
+                args: ["PATH=${CLAUDE_PLUGIN_ROOT}/notes/nohup.md", "tool"],
+              },
+              {
+                type: "command",
                 command: "cat",
                 args: [
                   "${CLAUDE_PLUGIN_ROOT}/docs/${RELEASE}.md",
@@ -1582,8 +1633,19 @@ describe("hookCommandPaths", () => {
         knownPath: "/notes/split-sh.md",
         kind: "shell",
       },
-      { path: "/bin/", knownPath: "/bin/", kind: "literal" },
-      { path: "/lib/tool.jar", knownPath: "/lib/tool.jar", kind: "literal" },
+      { path: "/bin/", knownPath: "/bin/", kind: "assignment" },
+      {
+        path: "/lib/tool.jar",
+        knownPath: "/lib/tool.jar",
+        kind: "assignment",
+      },
+      { path: "/README.md", knownPath: "/README.md", kind: "literal" },
+      { path: "/work", knownPath: "/work", kind: "literal" },
+      {
+        path: "/notes/nohup.md",
+        knownPath: "/notes/nohup.md",
+        kind: "literal",
+      },
       {
         path: "/docs/${RELEASE}.md",
         knownPath: "/docs/${RELEASE}.md",
@@ -1731,6 +1793,37 @@ describe("variablePathProblems", () => {
     "plugin/references/guide.md": "",
     "shared/notes.md": "",
   };
+
+  test("reads a component's Markdown in any case, in a folder named as written", async () => {
+    const repository = await gitRepo(PLUGIN);
+
+    try {
+      const plugin = installedPlugin(join(repository, "plugin"));
+      const problemPaths = (file: string, markdown: string) =>
+        variablePathProblems(plugin, file, markdown).map(({ path }) => path);
+
+      expect(
+        problemPaths("agents/notes.MD", "Read ${CLAUDE_PLUGIN_ROOT}/gone.md."),
+      ).toEqual(["agents/notes.MD"]);
+      expect(
+        problemPaths("Agents/notes.md", "Read ${CLAUDE_PLUGIN_ROOT}/gone.md."),
+      ).toEqual([]);
+      expect(
+        problemPaths(
+          "skills/demo/skill.md",
+          "Run ${CLAUDE_SKILL_DIR}/gone.sh.",
+        ),
+      ).toEqual(["skills/demo/skill.md"]);
+      expect(
+        problemPaths(
+          "Skills/demo/SKILL.md",
+          "Run ${CLAUDE_SKILL_DIR}/gone.sh.",
+        ),
+      ).toEqual([]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
 
   test("accepts the paths the installed plugin holds", async () => {
     const repository = await gitRepo(PLUGIN);
@@ -2235,6 +2328,19 @@ describe("malformed percent escapes", () => {
 });
 
 describe("validatePlugin", () => {
+  test("reads a skill only in the skills folder named as written", async () => {
+    const root = await gitRepo({
+      ".claude-plugin/plugin.json": '{"name": "demo"}',
+      "Skills/upper/SKILL.md": skill("name: other\ndescription: Does it."),
+    });
+
+    try {
+      expect(await validatePlugin(root)).toEqual({ checked: 2, problems: [] });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("checks skills, agents, commands, every Markdown link, the hooks file and the manifests", async () => {
     const root = await gitRepo({
       ".gitignore": "node_modules\n",

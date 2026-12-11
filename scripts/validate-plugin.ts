@@ -81,10 +81,17 @@ export interface VariablePath extends NamedPath {
 
 /**
  * Prose and frontmatter values, a code span or block, a shell block, a
- * shell-form hook command, a link or image destination, or an exec-form
- * argument.
+ * shell-form hook command, a link or image destination, an exec-form
+ * argument, or one that env reads as an assignment.
  */
-type PathKind = "text" | "code" | "shell" | "hook" | "link" | "literal";
+type PathKind =
+  | "text"
+  | "code"
+  | "shell"
+  | "hook"
+  | "link"
+  | "literal"
+  | "assignment";
 
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
@@ -106,12 +113,13 @@ const COMPONENT_HOMES: Record<string, string> = {
   hooks: "hooks/hooks.json",
 };
 
-// Claude Code matches a skill's SKILL.md and a component's .md in any case.
-const SKILL_FILE = /^skills\/[^/]+\/SKILL\.md$/i;
+// Claude Code joins a component folder's name as written, and matches the
+// Markdown file names in it in any case.
+const SKILL_FILE = /^skills\/[^/]+\/(?i:SKILL\.md)$/;
 
 /** Markdown that Claude Code loads as a skill, agent or command. */
 const COMPONENT_FILE =
-  /^(?:skills\/[^/]+\/SKILL|(?:agents|commands)\/.+)\.md$/i;
+  /^(?:skills\/[^/]+\/(?i:SKILL)|(?:agents|commands)\/.+)\.(?i:md)$/;
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
@@ -560,19 +568,14 @@ function prosePath(before: string, after: string): string | undefined {
 /**
  * The path a string passed as written names after the variable, as an
  * exec-form hook passes it to the process: the rest of the string, open
- * from another variable on.
+ * from another variable on. In a list such as the PATH=<root>/bin:/usr/bin
+ * env reads, the path is one entry.
  */
-function pathInLiteral(
-  textBefore: string,
-  after: string,
-): NamedPath | undefined {
+function pathInLiteral(after: string, list?: string): NamedPath | undefined {
   if (!after.startsWith("/")) {
     return undefined;
   }
 
-  // An assignment such as PATH=<root>/bin:/usr/bin, which env consumes,
-  // lists entries.
-  const list = LITERAL_PATH_LIST.exec(textBefore)?.[1];
   const entry = list === undefined ? after : (after.split(":")[0] ?? "");
   const path =
     FOLDER_LISTS.has(list ?? "") && !entry.endsWith("/") ? `${entry}/` : entry;
@@ -647,6 +650,9 @@ const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset)$/;
 /** Prefixes that read a NAME=value argument as an assignment, as env does. */
 const ASSIGNING_PREFIX = /^(?:.*\/)?(?:env|sudo)$/;
 
+/** A NAME=value word. */
+const ASSIGNMENT = /^[A-Za-z_]\w*=/;
+
 /** A quote that opens a whole PATH-style word, as in env "PATH=...". */
 const QUOTED_ASSIGNMENT = /(?<![^\s;&|(])(["'])([A-Za-z_]*PATH\+?=)/g;
 
@@ -672,15 +678,16 @@ function assignedList(textBefore: string): string | undefined {
   // The shell assigns only a NAME= it reads unquoted.
   const isQuoted =
     written.charAt(assignment.index) !== line.charAt(assignment.index);
+  const { start } = commandStart(words);
   const isAssignment =
-    ASSIGNING_BUILTIN.test(words[0] ?? "") ||
-    (commandStart(words).start === words.length &&
+    ASSIGNING_BUILTIN.test(words[start] ?? "") ||
+    (start === words.length &&
       (!isQuoted || words.some((word) => ASSIGNING_PREFIX.test(word))));
 
   return isAssignment ? assignment[1] : undefined;
 }
 
-/** A PATH-style assignment as one exec-form argument, up to the text's end. */
+/** A PATH-style assignment env reads, up to the text's end. */
 const LITERAL_PATH_LIST = /^([A-Za-z_]*PATH)=(?:[^:]*:)*$/;
 
 /**
@@ -742,7 +749,7 @@ function startsAt(pattern: RegExp, text: string, index: number): boolean {
 
 /** A heredoc operator and its delimiter word, quoted in part or not. */
 const HEREDOC =
-  /<<(-?)[ \t]*((?:'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.|[^\s;&|<>()'"\\])+)/y;
+  /<<(-?)[ \t]*((?:\$'(?:[^'\\\n]|\\.)*'|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.|[^\s;&|<>()'"\\])+)/y;
 
 /** A heredoc, by the line that ends its body. */
 interface Heredoc {
@@ -758,12 +765,76 @@ const BODY = "<<";
 /** The quote state inside $'...', which reads backslash escapes. */
 const ANSI_C = "$'";
 
+/** The escapes of one character that a $'...' string decodes. */
+const ANSI_C_ESCAPES = new Map([
+  ["a", "\x07"],
+  ["b", "\b"],
+  ["e", "\x1b"],
+  ["E", "\x1b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+  ["\\", "\\"],
+  ["'", "'"],
+  ['"', '"'],
+  ["?", "?"],
+]);
+
+const ANSI_C_ESCAPE =
+  /\\(?:([0-7]{1,3})|x([\dA-Fa-f]{1,2})|u([\dA-Fa-f]{1,4})|U([\dA-Fa-f]{1,8})|c([^])|([^]))/g;
+
+/** What a $'...' string holds, its escapes decoded as Bash decodes them. */
+function ansiCValue(body: string): string {
+  return body.replaceAll(
+    ANSI_C_ESCAPE,
+    (
+      escape,
+      octal?: string,
+      hex?: string,
+      unicode?: string,
+      longUnicode?: string,
+      control?: string,
+      other?: string,
+    ) => {
+      if (control !== undefined) {
+        return control === "?"
+          ? "\x7f"
+          : String.fromCodePoint(control.charCodeAt(0) & 0x1f);
+      }
+
+      if (other !== undefined) {
+        return ANSI_C_ESCAPES.get(other) ?? escape;
+      }
+
+      // An octal escape names one byte.
+      const code =
+        octal === undefined
+          ? Number.parseInt(hex ?? unicode ?? longUnicode ?? "", 16)
+          : Number.parseInt(octal, 8) & 0xff;
+
+      return code > 0x10ffff ? escape : String.fromCodePoint(code);
+    },
+  );
+}
+
 /** The word with its quotes and escapes taken off, as the shell reads it. */
 function withQuotesRemoved(word: string): string {
   return word.replaceAll(
-    /'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
-    (_part, single?: string, double?: string, escaped?: string) =>
-      single ?? double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") ?? escaped ?? "",
+    /\$'((?:[^'\\]|\\.)*)'|'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
+    (
+      _part,
+      ansiC?: string,
+      single?: string,
+      double?: string,
+      escaped?: string,
+    ) =>
+      (ansiC === undefined ? undefined : ansiCValue(ansiC)) ??
+      single ??
+      double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") ??
+      escaped ??
+      "",
   );
 }
 
@@ -1169,7 +1240,7 @@ function shellWord(
   backtickOpens = false,
 ): NamedPath {
   const parts = new RegExp(
-    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|([^${WORD_END[kind]}]+)`,
+    String.raw`\$'((?:[^'\\\n]|\\.)*)'|'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|((?:(?!\$')[^${WORD_END[kind]}])+)`,
     "y",
   );
   let path = "";
@@ -1177,7 +1248,9 @@ function shellWord(
   let end = 0;
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
-    const [, single, double, escaped, placeholder, plain] = part;
+    const [, ansiC, singleQuoted, double, escaped, placeholder, plain] = part;
+    // A $'...' string reads as a single-quoted one once its escapes decode.
+    const single = ansiC === undefined ? singleQuoted : ansiCValue(ansiC);
 
     // In a shell block, a placeholder such as <name> starts a part of the
     // path. Elsewhere there "<" redirects.
@@ -1339,7 +1412,9 @@ const PATH_READERS: Record<
   shell: (textBefore, after) => pathInCode(textBefore, after, "shell"),
   hook: (textBefore, after) => pathInCode(textBefore, after, "shell"),
   link: pathInDestination,
-  literal: pathInLiteral,
+  literal: (_textBefore, after) => pathInLiteral(after),
+  assignment: (textBefore, after) =>
+    pathInLiteral(after, LITERAL_PATH_LIST.exec(textBefore)?.[1]),
 };
 
 /**
@@ -1866,12 +1941,36 @@ function commandHookPassages(hook: unknown): Passage[] {
   }
 
   const script = execFormScript(command, args);
+  const assignments = execFormAssignments(command, args);
 
   return [command, ...args.filter((arg) => typeof arg === "string")].map(
-    (text, index): Passage =>
-      index > 0 && text === script
-        ? { text: text.replace(ENV_SPLIT_FLAG, ""), kind: "shell" }
-        : { text, kind: "literal" },
+    (text, index): Passage => {
+      if (index > 0 && text === script) {
+        return { text: text.replace(ENV_SPLIT_FLAG, ""), kind: "shell" };
+      }
+
+      return {
+        text,
+        kind: index > 0 && assignments.has(text) ? "assignment" : "literal",
+      };
+    },
+  );
+}
+
+/**
+ * The exec-form arguments that env or sudo reads as NAME=value, between
+ * the prefix and the command it runs.
+ */
+function execFormAssignments(
+  command: string,
+  commandArgs: readonly unknown[],
+): Set<unknown> {
+  const words: unknown[] = [command, ...commandArgs];
+  const prefixes = words.slice(0, commandStart(words).start);
+  const assigns = prefixes.some((word) => isWordLike(word, ASSIGNING_PREFIX));
+
+  return new Set(
+    assigns ? prefixes.filter((word) => isWordLike(word, ASSIGNMENT)) : [],
   );
 }
 
@@ -2088,8 +2187,12 @@ function frontmatterKind(
   const args = isRecord(holder) ? holder["args"] : undefined;
 
   if (typeof command === "string" && Array.isArray(args)) {
-    return key === "args" && text === execFormScript(command, args)
-      ? "shell"
+    if (key === "args" && text === execFormScript(command, args)) {
+      return "shell";
+    }
+
+    return key === "args" && execFormAssignments(command, args).has(text)
+      ? "assignment"
       : "literal";
   }
 
