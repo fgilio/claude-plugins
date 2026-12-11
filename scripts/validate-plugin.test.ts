@@ -703,6 +703,7 @@ describe("variablePaths", () => {
       "ME.md",
       "EOF",
       'export PATH="${CLAUDE_PLUGIN_ROOT}/opt-bin${PATH:+:$PATH}"',
+      'PATH+=":${CLAUDE_PLUGIN_ROOT}/appended:/usr/bin"',
       "```",
       "```console",
       "$ echo 'start'",
@@ -754,10 +755,11 @@ describe("variablePaths", () => {
       { path: "/notes/README.md/", line: 67 },
       { path: "/notes/README.md", line: 69 },
       { path: "/opt-bin/", line: 72 },
-      { path: "/notes/found.md", line: 77 },
-      { path: "/notes/prompted.md,old", line: 78 },
-      { path: "/notes/pct.md", line: 79 },
-      { path: "/scripts/run.sh", line: 80 },
+      { path: "/appended/", line: 73 },
+      { path: "/notes/found.md", line: 78 },
+      { path: "/notes/prompted.md,old", line: 79 },
+      { path: "/notes/pct.md", line: 80 },
+      { path: "/scripts/run.sh", line: 81 },
     ]);
   });
 
@@ -1195,6 +1197,7 @@ describe("hookCommandPaths", () => {
               "sh \\\n  -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/continued.sh'",
               String.raw`if sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/if.sh"'; then :; fi`,
               'sh -c "cat $CLAUDE_PLUGIN_ROOT/scripts/READ\\\nME.md"',
+              String.raw`env LABEL='release notes' sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/labeled.sh"'`,
             ].map(commandHook),
           },
         ],
@@ -1208,6 +1211,7 @@ describe("hookCommandPaths", () => {
       "/scripts/continued.sh",
       "/scripts/if.sh",
       "/scripts/README.md",
+      "/scripts/labeled.sh",
     ]);
   });
 
@@ -1271,6 +1275,8 @@ describe("hookCommandPaths", () => {
                 command: "/usr/bin/env",
                 args: [
                   "-i",
+                  "-u",
+                  "TRACE",
                   "DEBUG=1",
                   "sh",
                   "-c",

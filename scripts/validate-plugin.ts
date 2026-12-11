@@ -617,7 +617,7 @@ interface ShellContext {
  * is one shell word, quoted parts included.
  */
 const PATH_LIST =
-  /(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]*PATH)=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
+  /(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]*PATH)\+?=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
 
 /** What ends a list entry: a ":", or one an expansion such as ${PATH:+:$PATH} adds. */
 const LIST_SEPARATOR = /:|\$\{\w+:?[-+]:/;
@@ -888,6 +888,11 @@ function shellContextAt(text: string): ShellContext {
 const COMMAND_PREFIX =
   /^(?:[A-Za-z_]\w*=.*|(?:.*\/)?(?:exec|env|command|nohup|sudo|time)|if|then|elif|else|do|while|until|!|\{)$/;
 
+/** A shell word with its quotes, or a character that ends a command. */
+const SHELL_TOKEN =
+  /(?:[^\s'"\\;&|(`]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|(`\n]/g;
+const COMMAND_END = /^[;&|(`\n]$/;
+
 /** What stands in for the operand a shell's -c script would be. */
 const SCRIPT_MARK = "\uE004";
 
@@ -906,15 +911,11 @@ function nestedScript(
     return undefined;
   }
 
-  const words = (
-    textBefore
-      .slice(0, quoteStart)
-      .replaceAll("\\\n", "")
-      .split(/[;&|(`\n]/)
-      .at(-1) ?? ""
-  )
-    .trim()
-    .split(/\s+/)
+  const tokens =
+    textBefore.slice(0, quoteStart).replaceAll("\\\n", "").match(SHELL_TOKEN) ??
+    [];
+  const words = tokens
+    .slice(tokens.findLastIndex((token) => COMMAND_END.test(token)) + 1)
     .map(withQuotesRemoved);
 
   const [command = "", ...args] = words;
@@ -1687,8 +1688,36 @@ function commandHookPassages(hook: unknown): Passage[] {
 /** A shell an exec-form hook can hand a script. */
 const SHELL_COMMAND = /(?:^|\/)(?:ba|da|k|z)?sh$/;
 
-function isWordLike(word: unknown, pattern: RegExp): boolean {
+function isWordLike(word: unknown, pattern: RegExp): word is string {
   return typeof word === "string" && pattern.test(word);
+}
+
+/** The options of a command prefix that take the next word as their value. */
+const PREFIX_OPTION_WITH_VALUE = new Map([
+  ["env", /^(?:-[uCS]|--(?:unset|chdir|split-string))$/],
+  ["exec", /^-a$/],
+  ["sudo", /^(?:-[CDghprTtUu]|--(?:user|group|chdir|prompt))$/],
+  ["time", /^-[fo]$/],
+]);
+
+/** Where the command after any prefixes such as env -u NAME starts. */
+function commandStart(words: readonly unknown[]): number {
+  let start = 0;
+  let prefix = words[start];
+
+  while (isWordLike(prefix, COMMAND_PREFIX)) {
+    const withValue = PREFIX_OPTION_WITH_VALUE.get(prefix.replace(/^.*\//, ""));
+    let option = words[++start];
+
+    while (isWordLike(option, /^-/)) {
+      start += withValue?.test(option) ? 2 : 1;
+      option = words[start];
+    }
+
+    prefix = option;
+  }
+
+  return start;
 }
 
 /** A long shell option that takes the next argument as its value. */
@@ -1704,17 +1733,7 @@ function execFormScript(
   commandArgs: readonly unknown[],
 ): string | undefined {
   const words: unknown[] = [command, ...commandArgs];
-  let start = 0;
-
-  while (isWordLike(words[start], COMMAND_PREFIX)) {
-    start++;
-
-    while (isWordLike(words[start], /^-/)) {
-      start++;
-    }
-  }
-
-  const [shell, ...args] = words.slice(start);
+  const [shell, ...args] = words.slice(commandStart(words));
 
   if (!isWordLike(shell, SHELL_COMMAND)) {
     return undefined;
