@@ -14,6 +14,7 @@ import {
   linkTargets,
   main,
   manifestProblems,
+  marketplaceProblems,
   validatePlugin,
   variablePathProblems,
   variablePaths,
@@ -416,7 +417,7 @@ describe("variablePaths", () => {
       "",
       "Read **${CLAUDE_PLUGIN_ROOT}/references/bold.md**.",
       "Then ${CLAUDE_PLUGIN_ROOT}/references/snake\\_case.md, and `bun ${CLAUDE_PLUGIN_ROOT}/scripts/span.ts`now.",
-      "See [the guide](${CLAUDE_PLUGIN_ROOT}/references/my%20guide.md) and ![a logo](<${CLAUDE_SKILL_DIR}/a logo.png>).",
+      "See [the guide](${CLAUDE_PLUGIN_ROOT}/references/my%20guide.md) and ![a logo](<${CLAUDE_SKILL_DIR}/a logo.png>), [not](https://example.com/?file=${CLAUDE_PLUGIN_ROOT}/a.json).",
       "",
       "- ${CLAUDE_SKILL_DIR}/item.md",
       "  - ${CLAUDE_SKILL_DIR}/nested.md",
@@ -562,6 +563,8 @@ describe("variablePaths", () => {
       'echo "$( (true); cat ${CLAUDE_PLUGIN_ROOT}/group.md )"',
       'config="${CONFIG:-${CLAUDE_PLUGIN_ROOT}/default.json}"',
       'cat "${CONFIG:-${CLAUDE_PLUGIN_ROOT}/my config.json}"',
+      'jq "{}" "${CONFIG:-${CLAUDE_PLUGIN_ROOT}/package.json}"',
+      'cat "${DIR:-${CLAUDE_PLUGIN_ROOT}/scripts}/run.sh"',
       'echo "`cat ${CLAUDE_PLUGIN_ROOT}/quoted.md`"',
       'cat "${CLAUDE_PLUGIN_ROOT}/missing.md"<README.md>/dev/null',
       'cat "\\',
@@ -589,12 +592,14 @@ describe("variablePaths", () => {
       { path: "/group.md", line: 10 },
       { path: "/default.json", line: 11 },
       { path: "/my config.json", line: 12 },
-      { path: "/quoted.md", line: 13 },
-      { path: "/missing.md", line: 14 },
-      { path: "/notes/my file.md", line: 16 },
-      { path: "/scripts/check.ts", line: 19 },
-      { path: "/README.md", line: 20 },
-      { path: "/notes.md", line: 21 },
+      { path: "/package.json", line: 13 },
+      { path: "/scripts/run.sh", line: 14 },
+      { path: "/quoted.md", line: 15 },
+      { path: "/missing.md", line: 16 },
+      { path: "/notes/my file.md", line: 18 },
+      { path: "/scripts/check.ts", line: 21 },
+      { path: "/README.md", line: 22 },
+      { path: "/notes.md", line: 23 },
     ]);
   });
 
@@ -931,6 +936,54 @@ describe("variablePathProblems", () => {
   });
 });
 
+function marketplaceJson(
+  plugins: { name: string; source: unknown }[],
+  metadata = {},
+): string {
+  return JSON.stringify({ name: "acme", metadata, plugins });
+}
+
+function notAtRoot(source: string, name: string): string {
+  return `lists ${source} as the source of ${name}. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.`;
+}
+
+describe("marketplaceProblems", () => {
+  test("accepts the plugin at the repository root and plugins elsewhere", () => {
+    expect(
+      marketplaceProblems(
+        marketplaceJson([
+          { name: "root", source: "./" },
+          { name: "dot", source: "." },
+          { name: "remote", source: { source: "github", repo: "acme/demo" } },
+        ]),
+      ),
+    ).toEqual([]);
+  });
+
+  test("flags a local plugin in another folder", () => {
+    expect(
+      marketplaceProblems(
+        marketplaceJson(
+          [
+            { name: "nested", source: "./plugins/demo" },
+            { name: "named", source: "demo" },
+            { name: "outside", source: "./../demo" },
+          ],
+          { pluginRoot: "./plugins" },
+        ),
+      ),
+    ).toEqual([
+      notAtRoot("./plugins/demo", "nested"),
+      notAtRoot("demo", "named"),
+      notAtRoot("./../demo", "outside"),
+    ]);
+  });
+
+  test("leaves a file that does not parse to validate-json", () => {
+    expect(marketplaceProblems("{")).toEqual([]);
+  });
+});
+
 describe("manifestProblems", () => {
   test("accepts a manifest without a version", () => {
     expect(manifestProblems('{"name": "demo"}')).toEqual([]);
@@ -1111,10 +1164,12 @@ describe("malformed percent escapes", () => {
 });
 
 describe("validatePlugin", () => {
-  test("checks skills, agents, commands, every Markdown link, the hooks file and the manifest", async () => {
+  test("checks skills, agents, commands, every Markdown link, the hooks file and the manifests", async () => {
     const root = await gitRepo({
       ".gitignore": "node_modules\n",
       ".claude-plugin/plugin.json": '{"name": "demo", "version": "1.0.0"}',
+      ".claude-plugin/marketplace.json":
+        '{"name": "acme", "plugins": [{"name": "demo", "source": "./demo"}]}',
       "README.md":
         "See [the skill](skills/demo/SKILL.md), [gone](gone.md) and [out](../out.md).\n",
       "agents/reviewer.md": "Read ${CLAUDE_PLUGIN_ROOT}/gone.md.\n",
@@ -1131,7 +1186,7 @@ describe("validatePlugin", () => {
 
     try {
       expect(await validatePlugin(root)).toEqual({
-        checked: 9,
+        checked: 10,
         problems: [
           {
             path: "GUIDE.md",
@@ -1175,6 +1230,11 @@ describe("validatePlugin", () => {
             path: ".claude-plugin/plugin.json",
             message:
               'sets version to "1.0.0". Remove it: fleet plugins leave version out, so each merge to main reaches users.',
+          },
+          {
+            path: ".claude-plugin/marketplace.json",
+            message:
+              "lists ./demo as the source of demo. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.",
           },
         ],
       });

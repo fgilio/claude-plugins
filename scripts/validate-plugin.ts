@@ -478,30 +478,44 @@ function pathInText(lineBefore: string, after: string): NamedPath | undefined {
     : { path, knownPath: foldersBefore(path, path.search(OPEN_PART)) };
 }
 
-/** The path a link destination names right after a variable. */
+/**
+ * The path a link destination names after the variable that starts it. A
+ * variable elsewhere, such as in a query, names no file.
+ */
 function pathInDestination(
-  _lineBefore: string,
+  lineBefore: string,
   after: string,
 ): NamedPath | undefined {
+  if (lineBefore !== "") {
+    return undefined;
+  }
+
   const path = decodeLinkPath(after.split(/[?#]/)[0] ?? "");
 
   return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
 
+/** Where a line of shell leaves off. */
+interface ShellContext {
+  /** The quote left open, "#" in a comment, or "". */
+  quote: string;
+  /** Whether the line ends inside ${ }, such as the default of ${NAME:-default}. */
+  isInExpansion: boolean;
+}
+
 /**
- * The quote a line of shell leaves open at its end, "#" when it ends in a
- * comment, or "". A command substitution, $( ) or ` `, reads in a quote
- * context of its own, even inside double quotes.
+ * Reads a line of shell to its end. A command substitution, $( ) or ` `,
+ * reads in a quote context of its own, even inside double quotes.
  */
-function openQuoteAt(line: string): string {
-  // Each open substitution or group, with what closes it and the quote to
-  // return to.
+function shellContextAt(line: string): ShellContext {
+  // Each open substitution, group or expansion, with what closes it and the
+  // quote to return to.
   const outer: { closer: string; quote: string }[] = [];
   let quote = "";
 
   for (let index = 0; index < line.length; index++) {
     const char = line.charAt(index);
-    const closer = outer.at(-1)?.closer;
+    const opened = outer.at(-1);
 
     if (quote === "'") {
       quote = char === "'" ? "" : quote;
@@ -511,7 +525,16 @@ function openQuoteAt(line: string): string {
       outer.push({ closer: ")", quote });
       quote = "";
       index++;
-    } else if (char === "`" && quote === "" && closer === "`") {
+    } else if (char === "$" && line.charAt(index + 1) === "{") {
+      outer.push({ closer: "}", quote });
+      index++;
+    } else if (
+      char === "}" &&
+      opened?.closer === "}" &&
+      quote === opened.quote
+    ) {
+      outer.pop();
+    } else if (char === "`" && quote === "" && opened?.closer === "`") {
       quote = outer.pop()?.quote ?? "";
     } else if (char === "`") {
       outer.push({ closer: "`", quote });
@@ -520,7 +543,7 @@ function openQuoteAt(line: string): string {
       quote = char === '"' ? "" : quote;
     } else if (char === "(" && outer.length > 0) {
       outer.push({ closer: ")", quote });
-    } else if (char === ")" && closer === ")") {
+    } else if (char === ")" && opened?.closer === ")") {
       quote = outer.pop()?.quote ?? "";
     } else if (char === '"' || char === "'") {
       quote = char;
@@ -529,11 +552,34 @@ function openQuoteAt(line: string): string {
       outer.length === 0 &&
       /^\s?$/.test(line.charAt(index - 1))
     ) {
-      return "#";
+      return { quote: "#", isInExpansion: false };
     }
   }
 
-  return quote;
+  return { quote, isInExpansion: outer.at(-1)?.closer === "}" };
+}
+
+/**
+ * The text without the brace that closes the ${ } it starts inside, so the
+ * word goes on past a default, as in ${DIR:-<root>/scripts}/run.sh.
+ */
+function withoutClosingBrace(text: string): string {
+  let depth = 0;
+
+  for (let index = 0; index < text.length; index++) {
+    if (text.startsWith("${", index)) {
+      depth++;
+      index++;
+    } else if (text.charAt(index) === "}") {
+      if (depth === 0) {
+        return `${text.slice(0, index)}${text.slice(index + 1)}`;
+      }
+
+      depth--;
+    }
+  }
+
+  return text;
 }
 
 /**
@@ -616,7 +662,9 @@ function pathInCode(
   after: string,
   kind: "code" | "shell",
 ): NamedPath | undefined {
-  const lineQuote = openQuoteAt(lineBefore.replaceAll("\\\n", ""));
+  const { quote: lineQuote, isInExpansion } = shellContextAt(
+    lineBefore.replaceAll("\\\n", ""),
+  );
   const previous = lineBefore.slice(-1);
   const continued = after.replaceAll("\\\n", "");
 
@@ -628,15 +676,7 @@ function pathInCode(
     lineQuote !== "" && (previous === '"' || previous === "'")
       ? previous
       : lineQuote;
-  // Inside ${NAME:-default}, the default ends at its closing brace, and
-  // the quote around the expansion closes after it.
-  const isInExpansion =
-    lineBefore.split("${").length > lineBefore.split("}").length;
-  const braceEnd = continued.indexOf("}");
-  const joined =
-    isInExpansion && braceEnd !== -1
-      ? `${continued.slice(0, braceEnd)}${quote}`
-      : continued;
+  const joined = isInExpansion ? withoutClosingBrace(continued) : continued;
   const quoted =
     quote === "" ? undefined : shellWord(`${quote}${joined}`, kind);
   // A quote that does not close on its line ends the word.
@@ -943,6 +983,44 @@ export function manifestProblems(text: string): string[] {
   ];
 }
 
+/**
+ * Fleet checks read one plugin, at the repository root, so a marketplace
+ * lists no local plugin elsewhere.
+ */
+export function marketplaceProblems(text: string): string[] {
+  let marketplace: unknown;
+
+  try {
+    marketplace = JSON.parse(text);
+  } catch {
+    // validate-json.ts reports a file that does not parse.
+    return [];
+  }
+
+  if (!isRecord(marketplace) || !Array.isArray(marketplace["plugins"])) {
+    return [];
+  }
+
+  return marketplace["plugins"].flatMap((plugin: unknown, index: number) => {
+    const { name, source } = isRecord(plugin) ? plugin : {};
+
+    // A source object names a repository or package elsewhere.
+    if (typeof source !== "string") {
+      return [];
+    }
+
+    if (relative(".", source) === "") {
+      return [];
+    }
+
+    const listed = typeof name === "string" ? name : `plugins[${index}]`;
+
+    return [
+      `lists ${source} as the source of ${listed}. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.`,
+    ];
+  });
+}
+
 export function frontmatterProblems(path: string, markdown: string): string[] {
   const frontmatter = FRONTMATTER.exec(markdown)?.[1];
 
@@ -1112,6 +1190,7 @@ export async function validatePlugin(root: string): Promise<{
   const markdownPaths = filesToRead("*.md");
   const hooksPaths = filesToRead("hooks/hooks.json");
   const manifestPaths = filesToRead(".claude-plugin/plugin.json");
+  const marketplacePaths = filesToRead(".claude-plugin/marketplace.json");
 
   const markdownProblems = await Promise.all(
     markdownPaths.map(async (path) => {
@@ -1144,12 +1223,17 @@ export async function validatePlugin(root: string): Promise<{
     ).flat();
 
   return {
-    checked: markdownPaths.length + hooksPaths.length + manifestPaths.length,
+    checked:
+      markdownPaths.length +
+      hooksPaths.length +
+      manifestPaths.length +
+      marketplacePaths.length,
     problems: [
       ...symbolicLinkProblems(plugin),
       ...markdownProblems.flat(),
       ...(await jsonProblems(hooksPaths, hooksProblems)),
       ...(await jsonProblems(manifestPaths, manifestProblems)),
+      ...(await jsonProblems(marketplacePaths, marketplaceProblems)),
     ],
   };
 }
@@ -1175,7 +1259,7 @@ export async function main(root = process.cwd()): Promise<number> {
     return 1;
   }
 
-  console.log(`checked ${checked} Markdown, hooks and plugin.json files`);
+  console.log(`checked ${checked} Markdown, hooks and manifest files`);
 
   return 0;
 }
