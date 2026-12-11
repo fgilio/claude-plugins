@@ -85,7 +85,7 @@ export interface VariablePath extends NamedPath {
  * Prose and frontmatter values, a code span or block, a shell block, or a
  * link or image destination.
  */
-type PathKind = "text" | "code" | "shell" | "link";
+type PathKind = "text" | "code" | "shell" | "link" | "literal";
 
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
@@ -547,6 +547,22 @@ function prosePath(before: string, after: string): string | undefined {
   return PATH_IN_TEXT.exec(after)?.[0].replace(/(?<=[^./])\.+$/, "");
 }
 
+/**
+ * The path a string passed as written names after the variable, as an
+ * exec-form hook passes it to the process: the rest of the string, open
+ * from another variable on.
+ */
+function pathInLiteral(
+  _textBefore: string,
+  after: string,
+): NamedPath | undefined {
+  if (!after.startsWith("/")) {
+    return undefined;
+  }
+
+  return { path: after, knownPath: foldersBefore(after, after.indexOf("${")) };
+}
+
 function pathInText(lineBefore: string, after: string): NamedPath | undefined {
   const path = prosePath(lineBefore.slice(-1), after);
 
@@ -624,29 +640,54 @@ function startsAt(pattern: RegExp, text: string, index: number): boolean {
   return pattern.test(text);
 }
 
-/** A heredoc operator and its delimiter, quoted or not. */
-const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;&|<>()]+))/y;
+/** A heredoc operator and its delimiter word, quoted in part or not. */
+const HEREDOC =
+  /<<(-?)[ \t]*((?:'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.|[^\s;&|<>()'"\\])+)/y;
+
+/** A heredoc, by the line that ends its body. */
+interface Heredoc {
+  delimiter: string;
+  stripsIndent: boolean;
+  /** Whether the body runs $( ) and backticks, as when no quote marks the word. */
+  expands: boolean;
+}
+
+/** The quote state of an unquoted heredoc body, which expands like "...". */
+const BODY = "<<";
+
+/** The word with its quotes and escapes taken off, as the shell reads it. */
+function withQuotesRemoved(word: string): string {
+  return word.replaceAll(
+    /'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
+    (_part, single?: string, double?: string, escaped?: string) =>
+      single ?? double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") ?? escaped ?? "",
+  );
+}
 
 /**
- * Where the heredoc bodies that start at a line end, or -1 when the text
- * ends inside one. A delimiter line counts once its line break follows.
+ * Where the heredoc bodies that start at a line end. When the text ends in
+ * a body, the heredoc it belongs to and where that body starts.
  */
 function heredocBodiesEnd(
   text: string,
   start: number,
-  heredocs: { delimiter: string; stripsIndent: boolean }[],
+  heredocs: Heredoc[],
   tabsExpanded: boolean,
-): number {
-  // <<- strips leading tabs, which the Markdown parser turns into 4 spaces.
+): { end: number; open?: Heredoc } {
+  // <<- strips leading tabs. Where the Markdown parser turned them into
+  // spaces, it strips 4 spaces for each.
   const indent = tabsExpanded ? /^(?:\t| {4})+/ : /^\t+/;
   let lineStart = start;
 
-  for (const { delimiter, stripsIndent } of heredocs) {
+  for (const heredoc of heredocs) {
+    const { delimiter, stripsIndent } = heredoc;
+    const bodyStart = lineStart;
+
     for (;;) {
       const lineEnd = text.indexOf("\n", lineStart);
 
       if (lineEnd === -1) {
-        return -1;
+        return { end: bodyStart, open: heredoc };
       }
 
       const line = text.slice(lineStart, lineEnd);
@@ -659,7 +700,7 @@ function heredocBodiesEnd(
     }
   }
 
-  return lineStart;
+  return { end: lineStart };
 }
 
 /**
@@ -671,7 +712,7 @@ function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
   const outer: { closer: string; quote: string }[] = [];
-  const heredocs: { delimiter: string; stripsIndent: boolean }[] = [];
+  const heredocs: Heredoc[] = [];
   let quote = "";
 
   for (let index = 0; index < text.length; index++) {
@@ -711,30 +752,38 @@ function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
       quote = "";
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
+    } else if (quote === BODY) {
+      // The body is text, past its substitutions.
     } else if (char === "\n" && heredocs.length > 0) {
-      const bodiesEnd = heredocBodiesEnd(
+      const bodies = heredocBodiesEnd(
         text,
         index + 1,
         heredocs.splice(0),
         tabsExpanded,
       );
 
-      if (bodiesEnd === -1) {
+      // The text ends in a body. A quoted delimiter keeps it all text, and an
+      // unquoted one runs its substitutions.
+      if (bodies.open?.expands === false) {
         return prose;
       }
 
-      index = bodiesEnd - 1;
+      quote = bodies.open === undefined ? quote : BODY;
+      index = bodies.end - 1;
     } else if (text.startsWith("<<<", index)) {
       // A here-string, which opens no heredoc body.
       index += 2;
     } else if (text.startsWith("<<", index)) {
       HEREDOC.lastIndex = index;
 
-      const [heredoc, dash, single, double, plain] = HEREDOC.exec(text) ?? [];
-      const delimiter = single ?? double ?? plain;
+      const [heredoc, dash, word] = HEREDOC.exec(text) ?? [];
 
-      if (heredoc !== undefined && delimiter !== undefined) {
-        heredocs.push({ delimiter, stripsIndent: dash === "-" });
+      if (heredoc !== undefined && word !== undefined) {
+        heredocs.push({
+          delimiter: withQuotesRemoved(word),
+          stripsIndent: dash === "-",
+          expands: !/['"\\]/.test(word),
+        });
         index += heredoc.length - 1;
       }
     } else if (startsAt(CASE, text, index)) {
@@ -775,6 +824,11 @@ function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
     }
 
     quoteAround = opened.quote;
+  }
+
+  // The text ends in a heredoc body, or in a ${ } the body expands.
+  if (quoteAround === BODY) {
+    return prose;
   }
 
   return {
@@ -979,20 +1033,21 @@ const PATH_READERS: Record<
   shell: (textBefore, after, tabsExpanded) =>
     pathInCode(textBefore, after, "shell", tabsExpanded),
   link: pathInDestination,
+  literal: pathInLiteral,
 };
 
 /**
  * Each string in a YAML value, nested ones included, with the key it sits
- * under. An alias shares the object it names, so each object is read once,
- * a cycle included.
+ * under and the mapping that holds that key.
  */
 function yamlStrings(
   value: unknown,
   key: string,
+  holder: unknown,
   seen = new Map<object, Set<string>>(),
-): { text: string; key: string }[] {
+): { text: string; key: string; holder: unknown }[] {
   if (typeof value === "string") {
-    return [{ text: value, key }];
+    return [{ text: value, key, holder }];
   }
 
   if (typeof value !== "object" || value === null) {
@@ -1009,14 +1064,71 @@ function yamlStrings(
 
   seen.set(value, keys.add(key));
 
-  const entries: [string, unknown][] = Array.isArray(value)
-    ? value.map((item: unknown) => [key, item])
-    : Object.entries(value);
+  if (Array.isArray(value)) {
+    return value.flatMap((item: unknown) =>
+      yamlStrings(item, key, holder, seen),
+    );
+  }
 
-  return entries.flatMap(([itemKey, item]) => yamlStrings(item, itemKey, seen));
+  return Object.entries(value).flatMap(([itemKey, item]) =>
+    yamlStrings(item, itemKey, value, seen),
+  );
 }
 
 const onItsOwnLines = (children: string) => `\n${children}\n`;
+
+/** What stands in for a tab, which Bun.markdown leaves as written. */
+const TAB_STAND_IN = "\uE003";
+
+/** The code blocks Bun.markdown reports, in document order. */
+function codeBlocks(markdown: string): string[] {
+  const found: string[] = [];
+
+  Bun.markdown.render(markdown, {
+    code: (children) => {
+      found.push(children);
+      return "";
+    },
+  });
+
+  return found;
+}
+
+/** Text with each leading tab turned into spaces, to the next stop of 4. */
+function withLeadingTabsExpanded(text: string): string {
+  return text.replaceAll(/^[ \t]+/gm, (indent) => {
+    let column = 0;
+
+    for (const char of indent) {
+      column = char === "\t" ? column + 4 - (column % 4) : column + 1;
+    }
+
+    return " ".repeat(column);
+  });
+}
+
+/**
+ * Each code block as the source writes it, tabs included, by its place in
+ * the document. Bun.markdown turns leading tabs into spaces, so a parse
+ * with each tab stood in for gives a block as written wherever the two
+ * parses agree. Each tagged variable makes its block unique, so a block a
+ * tab indents, which the second parse reads as text, never stands in for
+ * another.
+ */
+function codeAsWritten(markdown: string): (string | undefined)[] {
+  if (!markdown.includes("\t")) {
+    return [];
+  }
+
+  const expanded = codeBlocks(markdown);
+  const written = codeBlocks(markdown.replaceAll("\t", TAB_STAND_IN)).map(
+    (block) => block.replaceAll(TAB_STAND_IN, "\t"),
+  );
+
+  return written.map((block, index) =>
+    withLeadingTabsExpanded(block) === expanded[index] ? block : undefined,
+  );
+}
 
 /**
  * The text of a Markdown document as a parser reads it, each block on
@@ -1025,6 +1137,8 @@ const onItsOwnLines = (children: string) => `\n${children}\n`;
 function parsedText(markdown: string): { text: string; chunks: Passage[] } {
   const chunks: Passage[] = [];
   const titles: string[] = [];
+  const written = codeAsWritten(markdown);
+  let block = 0;
   const setAside = (text: string, kind: PathKind, tabsExpanded = false) => {
     chunks.push({ text, kind, tabsExpanded });
     return "\n";
@@ -1036,23 +1150,26 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
     blockquote: onItsOwnLines,
     code: (children, meta) => {
       const language = meta?.language ?? "";
+      const asWritten = written[block++];
+      const code = asWritten ?? children;
+      const tabsExpanded = asWritten === undefined && markdown.includes("\t");
 
       // Each transcript line reads on its own, so output never opens a
       // quote for the next command.
       if (TRANSCRIPT_LANGUAGE.test(language)) {
-        children
+        code
           .split(/(?<!\\)\n/)
           .forEach((line) =>
-            chunks.push({ text: line, kind: "shell", tabsExpanded: true }),
+            chunks.push({ text: line, kind: "shell", tabsExpanded }),
           );
 
         return "\n";
       }
 
       return setAside(
-        children,
+        code,
         SCRIPT_LANGUAGE.test(language) ? "shell" : "code",
-        true,
+        tabsExpanded,
       );
     },
     codespan: (children) => setAside(children, "code"),
@@ -1369,6 +1486,28 @@ function withJsonEscapesSpelledOut(json: string): string {
 }
 
 /**
+ * The strings a command hook runs. With args, the hook runs as exec form,
+ * which passes the command and each argument as written. Without, a shell
+ * reads the command.
+ */
+function commandHookPassages(hook: unknown): Passage[] {
+  if (!isRecord(hook) || typeof hook["command"] !== "string") {
+    return [];
+  }
+
+  const args: unknown = hook["args"];
+
+  if (!Array.isArray(args)) {
+    return [{ text: hook["command"], kind: "shell" }];
+  }
+
+  return [
+    hook["command"],
+    ...args.filter((arg) => typeof arg === "string"),
+  ].map((text): Passage => ({ text, kind: "literal" }));
+}
+
+/**
  * The paths the command hooks in a hooks.json name through a variable,
  * read as a shell reads each command.
  */
@@ -1394,11 +1533,7 @@ export function hookCommandPaths(json: string): VariablePath[] {
         ? matcher["hooks"]
         : [],
     )
-    .flatMap((hook): Passage[] =>
-      isRecord(hook) && typeof hook["command"] === "string"
-        ? [{ text: hook["command"], kind: "shell" }]
-        : [],
-    );
+    .flatMap(commandHookPassages);
   const paths = passagePaths(commands);
 
   return namedVariablePaths(
@@ -1431,20 +1566,40 @@ function frontmatterPassages(
 
   return isRecord(fields)
     ? Object.entries(fields).flatMap(([field, value]) =>
-        yamlStrings(value, field).map(({ text, key }) => ({
+        yamlStrings(value, field, fields).map(({ text, key, holder }) => ({
           text,
-          kind: frontmatterKind(field, key),
+          kind: frontmatterKind(field, key, holder),
         })),
       )
-    : yamlStrings(fields, "").map(({ text }) => ({ text, kind: "text" }));
+    : yamlStrings(fields, "", undefined).map(({ text }) => ({
+        text,
+        kind: "text",
+      }));
 }
 
-function frontmatterKind(field: string, key: string): PathKind {
+function frontmatterKind(
+  field: string,
+  key: string,
+  holder: unknown,
+): PathKind {
   if (field === "allowed-tools") {
     return "code";
   }
 
-  return field === "hooks" && key === "command" ? "shell" : "text";
+  if (field !== "hooks" || (key !== "command" && key !== "args")) {
+    return "text";
+  }
+
+  const isExecForm =
+    isRecord(holder) &&
+    typeof holder["command"] === "string" &&
+    Array.isArray(holder["args"]);
+
+  if (isExecForm) {
+    return "literal";
+  }
+
+  return key === "command" ? "shell" : "text";
 }
 
 /**

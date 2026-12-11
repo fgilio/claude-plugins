@@ -664,6 +664,16 @@ describe("variablePaths", () => {
       "cat ${CLAUDE_PLUGIN_ROOT}/notes/after-comment.md,old",
       "echo joined \\",
       "# so this is a comment: ${CLAUDE_PLUGIN_ROOT}/notes/joined.md,old",
+      'cat <<E"OF"',
+      "EOF",
+      "cat ${CLAUDE_PLUGIN_ROOT}/after-mixed.md,old",
+      "cat <<EOF",
+      'Version: $(cat "${CLAUDE_PLUGIN_ROOT}/notes/sub,dir.md")',
+      "EOF",
+      "cat <<-EOF",
+      "    EOF",
+      "It's ${CLAUDE_PLUGIN_ROOT}/notes/four.md,",
+      "\tEOF",
       "```",
       "```console",
       "$ echo 'start'",
@@ -693,8 +703,37 @@ describe("variablePaths", () => {
       { path: "/notes/nested.md", line: 29 },
       { path: "/notes/after-comment.md,old", line: 31 },
       { path: "/notes/joined.md", line: 33 },
-      { path: "/scripts/run.sh", line: 38 },
+      { path: "/after-mixed.md,old", line: 36 },
+      { path: "/notes/sub,dir.md", line: 38 },
+      { path: "/notes/four.md", line: 42 },
+      { path: "/scripts/run.sh", line: 48 },
     ]);
+  });
+
+  test("ends a <<- heredoc at a tab-indented delimiter, as written or as the parser expands it", () => {
+    const spaces = [
+      "```bash",
+      "cat <<-EOF",
+      "    EOF",
+      "It's ${CLAUDE_PLUGIN_ROOT}/notes/four.md,",
+      "EOF",
+      "```",
+    ].join("\n");
+    const indentedByTab = [
+      "\tAn indented code block",
+      "",
+      "```bash",
+      "cat <<-EOF",
+      "\tEOF",
+      "cat ${CLAUDE_PLUGIN_ROOT}/after.md,old",
+      "```",
+    ].join("\n");
+
+    expect(
+      [...variablePaths(spaces), ...variablePaths(indentedByTab)].map(
+        ({ path }) => path,
+      ),
+    ).toEqual(["/notes/four.md", "/after.md,old"]);
   });
 
   test("reads a span Claude Code runs as a shell reads it", () => {
@@ -832,6 +871,32 @@ describe("variablePaths", () => {
       { path: "/README.md,old", line: 2, kind: "shell" },
       { path: "/docs/a.md", line: 4, kind: "text" },
       { path: "/docs/a.md,old", line: 4, kind: "shell" },
+    ]);
+  });
+
+  test("reads an exec-form hook's command and args as written", () => {
+    const markdown = [
+      "---",
+      "hooks:",
+      "  PreToolUse:",
+      "    - hooks:",
+      "        - type: command",
+      "          command: ${CLAUDE_PLUGIN_ROOT}/bin/tool",
+      "          args:",
+      "            - ${CLAUDE_PLUGIN_ROOT}/notes/a b.md,old",
+      "            - $CLAUDE_PLUGIN_ROOT/bare.sh",
+      "        - type: command",
+      "          command: cat ${CLAUDE_PLUGIN_ROOT}/notes/shell\\ file.md",
+      "          args: not a list",
+      "---",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, kind }) => ({ path, kind })),
+    ).toEqual([
+      { path: "/bin/tool", kind: "literal" },
+      { path: "/notes/a b.md,old", kind: "literal" },
+      { path: "/notes/shell file.md", kind: "shell" },
     ]);
   });
 
@@ -1025,6 +1090,81 @@ describe("hookPathProblems", () => {
 });
 
 describe("hookCommandPaths", () => {
+  test("reads an exec-form hook's command and args as written", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command: "${CLAUDE_PLUGIN_ROOT}/bin/tool",
+                args: [
+                  "${CLAUDE_PLUGIN_ROOT}/scripts/*.sh",
+                  "--config=${CLAUDE_PLUGIN_ROOT}/a b.json",
+                  "$CLAUDE_PLUGIN_ROOT/bare.sh",
+                  "${CLAUDE_PLUGIN_ROOT}/cache/${CLAUDE_PLUGIN_ROOT}",
+                  7,
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(
+      hookCommandPaths(json).map(({ path, knownPath, kind }) => ({
+        path,
+        knownPath,
+        kind,
+      })),
+    ).toEqual([
+      { path: "/bin/tool", knownPath: "/bin/tool", kind: "literal" },
+      {
+        path: "/scripts/*.sh",
+        knownPath: "/scripts/*.sh",
+        kind: "literal",
+      },
+      { path: "/a b.json", knownPath: "/a b.json", kind: "literal" },
+      {
+        path: "/cache/${CLAUDE_PLUGIN_ROOT}",
+        knownPath: "/cache/",
+        kind: "literal",
+      },
+    ]);
+  });
+
+  test("runs the substitutions in an unquoted heredoc body, never a quoted one", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              commandHook(
+                [
+                  "cat <<EOF",
+                  '$(cat "$CLAUDE_PLUGIN_ROOT/scripts/sub.sh")',
+                  "`cat $CLAUDE_PLUGIN_ROOT/scripts/tick.sh`",
+                  "$CLAUDE_PLUGIN_ROOT/scripts/text.sh ${HOME:-$CLAUDE_PLUGIN_ROOT/scripts/default.sh}",
+                  "EOF",
+                  "cat <<'EOF'",
+                  '$(cat "$CLAUDE_PLUGIN_ROOT/scripts/literal.sh")',
+                  "EOF",
+                ].join("\n"),
+              ),
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/scripts/sub.sh",
+      "/scripts/tick.sh",
+    ]);
+  });
+
   test("strips only tabs before a <<- delimiter, as the shell does", () => {
     const json = JSON.stringify({
       hooks: {
