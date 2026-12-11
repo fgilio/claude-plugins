@@ -104,8 +104,12 @@ const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
 const PATH_VARIABLE = /\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
 
-/** A variable that starts a path, alone or before its first "/". */
-const LEADING_VARIABLE = /^\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}(?:\/|$)/;
+/**
+ * A variable that starts a path: alone, before its first "/", or before a
+ * link's query or fragment.
+ */
+const LEADING_VARIABLE =
+  /^\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}(?:[/?#]|$)/;
 
 const OPEN_TAG = "\uE001";
 
@@ -576,13 +580,10 @@ function shellContextAt(text: string): ShellContext {
       index++;
     } else if (char === "$" && text.charAt(index + 1) === "{") {
       outer.push({ closer: "}", quote });
+      quote = "";
       index++;
-    } else if (
-      char === "}" &&
-      opened?.closer === "}" &&
-      quote === opened.quote
-    ) {
-      outer.pop();
+    } else if (char === "}" && quote === "" && opened?.closer === "}") {
+      quote = outer.pop()?.quote ?? "";
     } else if (char === "`" && quote === "" && opened?.closer === "`") {
       quote = outer.pop()?.quote ?? "";
     } else if (char === "`") {
@@ -598,7 +599,10 @@ function shellContextAt(text: string): ShellContext {
       }
 
       index = bodiesEnd - 1;
-    } else if (text.startsWith("<<", index) && !text.startsWith("<<<", index)) {
+    } else if (text.startsWith("<<<", index)) {
+      // A here-string, which opens no heredoc body.
+      index += 2;
+    } else if (text.startsWith("<<", index)) {
       HEREDOC.lastIndex = index;
 
       const [heredoc, dash, single, double, plain] = HEREDOC.exec(text) ?? [];
@@ -629,7 +633,22 @@ function shellContextAt(text: string): ShellContext {
     }
   }
 
-  return { quote, isProse: false, closers: outer.map(({ closer }) => closer) };
+  // Inside ${ }, the quote around the expansion still holds.
+  let quoteAround = quote;
+
+  for (const opened of outer.toReversed()) {
+    if (quoteAround !== "" || opened.closer !== "}") {
+      break;
+    }
+
+    quoteAround = opened.quote;
+  }
+
+  return {
+    quote: quoteAround,
+    isProse: false,
+    closers: outer.map(({ closer }) => closer),
+  };
 }
 
 /**
@@ -1058,11 +1077,28 @@ export function variablePathProblems(
 }
 
 /**
- * Fleet plugins leave version out of plugin.json, so Claude Code takes each
- * commit as a new version and every merge to main reaches users. They keep
- * skills, agents and commands in the default folders, the ones these
- * checks read.
+ * Fleet plugins leave version out, so Claude Code takes each commit as a
+ * new version and every merge to main reaches users. They keep skills,
+ * agents and commands in the default folders, the ones these checks read.
+ * A plugin.json and each marketplace entry follow both rules.
  */
+function fleetPluginProblems(
+  entry: Record<string, unknown>,
+  subject = "",
+): string[] {
+  return [
+    ...("version" in entry
+      ? [
+          `sets version${subject} to ${JSON.stringify(entry["version"])}. Remove it: fleet plugins leave version out, so each merge to main reaches users.`,
+        ]
+      : []),
+    ...COMPONENT_KEYS.filter((key) => key in entry).map(
+      (key) =>
+        `sets ${key}${subject}. Remove it and keep ${key} in the default ${key}/ folder, the only one the fleet checks read.`,
+    ),
+  ];
+}
+
 export function manifestProblems(text: string): string[] {
   let manifest: unknown;
 
@@ -1073,37 +1109,30 @@ export function manifestProblems(text: string): string[] {
     return [];
   }
 
-  if (!isRecord(manifest)) {
-    return [];
-  }
-
-  return [
-    ...("version" in manifest
-      ? [
-          `sets version to ${JSON.stringify(manifest["version"])}. Remove it: fleet plugins leave version out, so each merge to main reaches users.`,
-        ]
-      : []),
-    ...componentKeyProblems(manifest),
-  ];
-}
-
-/**
- * The component folders a manifest or marketplace entry sets, which move
- * components out of the default folders the checks read.
- */
-function componentKeyProblems(entry: unknown, subject = ""): string[] {
-  return isRecord(entry)
-    ? COMPONENT_KEYS.filter((key) => key in entry).map(
-        (key) =>
-          `sets ${key}${subject}. Remove it and keep ${key} in the default ${key}/ folder, the only one the fleet checks read.`,
-      )
-    : [];
+  return isRecord(manifest) ? fleetPluginProblems(manifest) : [];
 }
 
 /**
  * Fleet checks read one plugin, at the repository root, so a marketplace
- * lists no local plugin elsewhere.
+ * lists no local plugin elsewhere, and none that a command supplies.
  */
+function sourceProblems(source: unknown, listed: string): string[] {
+  if (isRecord(source) && source["source"] === "command") {
+    return [
+      `lists a command as the source of ${listed}. Fleet checks cannot read a plugin a command supplies, so list it by repository.`,
+    ];
+  }
+
+  // Any other source object names a repository or package elsewhere.
+  if (typeof source !== "string" || relative(".", source) === "") {
+    return [];
+  }
+
+  return [
+    `lists ${source} as the source of ${listed}. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.`,
+  ];
+}
+
 export function marketplaceProblems(text: string): string[] {
   let marketplace: unknown;
 
@@ -1119,22 +1148,16 @@ export function marketplaceProblems(text: string): string[] {
   }
 
   return marketplace["plugins"].flatMap((plugin: unknown, index: number) => {
-    const { name, source } = isRecord(plugin) ? plugin : {};
-
-    // A source object names a repository or package elsewhere.
-    if (typeof source !== "string") {
+    if (!isRecord(plugin)) {
       return [];
     }
 
+    const { name, source } = plugin;
     const listed = typeof name === "string" ? name : `plugins[${index}]`;
 
-    if (relative(".", source) === "") {
-      return componentKeyProblems(plugin, ` for ${listed}`);
-    }
-
-    return [
-      `lists ${source} as the source of ${listed}. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.`,
-    ];
+    return sourceProblems(source, listed).concat(
+      fleetPluginProblems(plugin, ` for ${listed}`),
+    );
   });
 }
 

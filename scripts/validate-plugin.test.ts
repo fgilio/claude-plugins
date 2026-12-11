@@ -263,7 +263,7 @@ describe("brokenLinkTargets", () => {
       "skills/demo/SKILL.md": "",
     });
     const markdown =
-      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md)";
+      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md) [top](${CLAUDE_PLUGIN_ROOT}#top)";
 
     try {
       const plugin = installedPlugin(root);
@@ -274,6 +274,7 @@ describe("brokenLinkTargets", () => {
         "${CLAUDE_PLUGIN_ROOT}/gone.md",
         "${CLAUDE_SKILL_DIR}/gone.md",
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
+        "${CLAUDE_PLUGIN_ROOT}#top",
       ]);
       expect(targetsIn("agents/reviewer.md")).toEqual([
         "${CLAUDE_SKILL_DIR}/gone.md",
@@ -617,6 +618,9 @@ describe("variablePaths", () => {
       "\tdon't",
       "\tEND",
       "cat ${CLAUDE_PLUGIN_ROOT}/later\\ file.md",
+      'read -r topic <<< "$INPUT"',
+      "cat ${CLAUDE_PLUGIN_ROOT}/READ\\ME.md",
+      'cat "${CONFIG:-"${CLAUDE_PLUGIN_ROOT}/docs/my guide.md"}"',
       "```",
     ].join("\n");
 
@@ -628,6 +632,8 @@ describe("variablePaths", () => {
       { path: "/notes/body.md", line: 6 },
       { path: "/after.md", line: 8 },
       { path: "/later file.md", line: 12 },
+      { path: "/README.md", line: 14 },
+      { path: "/docs/my guide.md", line: 15 },
     ]);
   });
 
@@ -1009,15 +1015,23 @@ describe("marketplaceProblems", () => {
     ).toEqual([]);
   });
 
-  test("flags a component folder on the plugin at the root", () => {
+  test("holds each entry to the plugin.json rules, and flags a command source", () => {
     expect(
       marketplaceProblems(
         marketplaceJson([
           { name: "root", source: "./", strict: false, skills: ["./extra/"] },
+          {
+            name: "remote",
+            source: { source: "github", repo: "acme/demo" },
+            version: "1.0.0",
+          },
+          { name: "built", source: { source: "command", command: "make" } },
         ]),
       ),
     ).toEqual([
       "sets skills for root. Remove it and keep skills in the default skills/ folder, the only one the fleet checks read.",
+      'sets version for remote to "1.0.0". Remove it: fleet plugins leave version out, so each merge to main reaches users.',
+      "lists a command as the source of built. Fleet checks cannot read a plugin a command supplies, so list it by repository.",
     ]);
   });
 
