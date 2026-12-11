@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
@@ -58,10 +58,19 @@ export interface BrokenLink extends LinkTarget {
 
 type PathVariable = "CLAUDE_PLUGIN_ROOT" | "CLAUDE_SKILL_DIR";
 
-export interface VariablePath {
-  variable: PathVariable;
+/** A path a variable names, and the part of it that names known files. */
+interface NamedPath {
   /** The path after the variable, from its leading "/". */
   path: string;
+  /**
+   * The folders before a placeholder, glob or variable leaves the path
+   * open, or the whole path when nothing does.
+   */
+  knownPath: string;
+}
+
+export interface VariablePath extends NamedPath {
+  variable: PathVariable;
   line: number;
   /** Where the path sits, which sets how it is read and resolved. */
   kind: PathKind;
@@ -263,11 +272,12 @@ function absence(
     return undefined;
   }
 
-  const onDisk = statSync(path, { throwIfNoEntry: false });
+  // A path through a file does not exist either.
+  if (!existsSync(path)) {
+    return "missing";
+  }
 
-  return onDisk !== undefined && (!isFolder || onDisk.isDirectory())
-    ? "uncommitted"
-    : "missing";
+  return isFolder && !statSync(path).isDirectory() ? "missing" : "uncommitted";
 }
 
 /** Whether Claude Code substitutes this variable in this Markdown file. */
@@ -356,28 +366,22 @@ export function linkProblems(
   );
 }
 
-/**
- * Cuts a path back to the folders before its first open part, since only
- * they name a file.
- */
-function knownPart(path: string): string {
-  const open = path.search(OPEN_PART);
-
-  return open === -1 ? path : path.slice(0, path.lastIndexOf("/", open) + 1);
+/** Cuts a path back to the folders before an index, unless it is -1. */
+function foldersBefore(path: string, index: number): string {
+  return index === -1 ? path : path.slice(0, path.lastIndexOf("/", index) + 1);
 }
 
 /**
- * The path that text names right after a variable, given the character
- * before the variable, or undefined when no "/" follows it. A path in
- * quotes runs to the closing quote, spaces included. After a variable
- * quoted on its own, as in "${CLAUDE_PLUGIN_ROOT}"/scripts/run.sh, it runs
- * on past the quote. Elsewhere a period that ends the sentence is not part
- * of it.
+ * The path prose names right after a variable, given the character before
+ * the variable, or undefined when no "/" follows it. A path in quotes runs
+ * to the closing quote, spaces included. After a variable quoted on its
+ * own, as in "${CLAUDE_PLUGIN_ROOT}"/scripts/run.sh, it runs on past the
+ * quote. Elsewhere a period that ends the sentence is not part of it.
  */
-function pathInText(before: string, after: string): string | undefined {
+function prosePath(before: string, after: string): string | undefined {
   if (before === '"' || before === "'") {
     if (after.startsWith(before)) {
-      return pathInText("", after.slice(1));
+      return prosePath("", after.slice(1));
     }
 
     const end = after.indexOf(before);
@@ -391,51 +395,110 @@ function pathInText(before: string, after: string): string | undefined {
   return PATH_IN_TEXT.exec(after)?.[0].replace(/(?<=[^./])\.+$/, "");
 }
 
+function pathInText(lineBefore: string, after: string): NamedPath | undefined {
+  const path = prosePath(lineBefore.slice(-1), after);
+
+  return path === undefined
+    ? undefined
+    : { path, knownPath: foldersBefore(path, path.search(OPEN_PART)) };
+}
+
 /** The path a link destination names right after a variable. */
-function pathInDestination(_before: string, after: string): string | undefined {
-  return after.startsWith("/")
-    ? decodeLinkPath(after.split(/[?#]/)[0] ?? "")
-    : undefined;
+function pathInDestination(
+  _lineBefore: string,
+  after: string,
+): NamedPath | undefined {
+  const path = decodeLinkPath(after.split(/[?#]/)[0] ?? "");
+
+  return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
 
 /**
- * A shell word as a shell reads it on one line: quoted strings, escaped
- * characters, placeholders such as <name> and plain runs, up to the first
- * space or punctuation mark that ends a word or a path in other code.
+ * The quote a line of shell leaves open at its end, "#" when it ends in a
+ * comment, or "".
  */
-function shellWord(text: string): string {
+function openQuoteAt(line: string): string {
+  const tokens = /'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)#.*|[^'"\\]/y;
+  let end = 0;
+
+  for (
+    let token = tokens.exec(line);
+    token !== null;
+    token = tokens.exec(line)
+  ) {
+    if (token[0].startsWith("#")) {
+      return "#";
+    }
+
+    end = tokens.lastIndex;
+  }
+
+  const rest = line.charAt(end);
+
+  return rest === '"' || rest === "'" ? rest : "";
+}
+
+/**
+ * The shell word at the start of a line, up to the first space or mark
+ * that ends a word or a path in other code. Quotes and escapes keep a
+ * glob in it literal, while a placeholder such as <name> or another
+ * variable leaves it open anywhere.
+ */
+function shellWord(text: string): NamedPath {
   const parts =
     /'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!&\\]+)/y;
-  let word = "";
+  let path = "";
+  let open = -1;
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
     const [, single, double, escaped, plain] = part;
-
     // In double quotes a backslash escapes only these characters.
-    word +=
+    const literal =
       single ?? double?.replace(/\\([\\"$`])/g, "$1") ?? escaped ?? plain ?? "";
+    const openAt =
+      escaped === undefined
+        ? literal.search(plain === undefined ? /[<$]/ : OPEN_PART)
+        : -1;
+
+    if (open === -1 && openAt !== -1) {
+      open = path.length + openAt;
+    }
+
+    path += literal;
   }
 
-  return word;
+  return { path, knownPath: foldersBefore(path, open) };
 }
 
 /**
- * The path code names right after a variable, given the character before
- * the variable. Quotes and backslashes join the path as a shell reads
- * them, so "${CLAUDE_PLUGIN_ROOT}/scripts"/run.sh and
- * ${CLAUDE_PLUGIN_ROOT}/scripts/render\ chart.sh each name one file.
+ * The path code names right after a variable, given the line before the
+ * variable. Code reads as a shell reads it, so a quote opened earlier in
+ * the word, as in "--config=${CLAUDE_PLUGIN_ROOT}/my config.json", or an
+ * escaped space keeps the path whole. A quote right before the variable
+ * opens the innermost string, as in code a shell passes on:
+ * python3 -c 'open("${CLAUDE_PLUGIN_ROOT}/data.json")'. A comment reads
+ * as prose.
  */
-function pathInCode(before: string, after: string): string | undefined {
-  const quoted =
-    before === '"' || before === "'" ? shellWord(`${before}${after}`) : "";
-  const word = quoted === "" ? shellWord(after) : quoted;
+function pathInCode(lineBefore: string, after: string): NamedPath | undefined {
+  const lineQuote = openQuoteAt(lineBefore);
+  const previous = lineBefore.slice(-1);
 
-  return word.startsWith("/") ? word : undefined;
+  if (lineQuote === "#") {
+    return pathInText(lineBefore, after);
+  }
+
+  const quote = previous === '"' || previous === "'" ? previous : lineQuote;
+  const quoted = quote === "" ? undefined : shellWord(`${quote}${after}`);
+  // A quote that does not close on its line ends the word.
+  const word =
+    quoted === undefined || quoted.path === "" ? shellWord(after) : quoted;
+
+  return word.path.startsWith("/") ? word : undefined;
 }
 
 const PATH_READERS: Record<
   PathKind,
-  (before: string, after: string) => string | undefined
+  (lineBefore: string, after: string) => NamedPath | undefined
 > = {
   text: pathInText,
   code: pathInCode,
@@ -530,14 +593,16 @@ export function variablePaths(markdown: string): VariablePath[] {
   const { text, code, targets } = parsedText(tagged.replace(FRONTMATTER, ""));
   const parsedPaths = new Map<
     number,
-    { path: string | undefined; kind: PathKind }
+    { named: NamedPath | undefined; kind: PathKind }
   >();
   const collect = (parsed: string, kind: PathKind) => {
     for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
+      const lineStart = parsed.lastIndexOf("\n", match.index) + 1;
+
       parsedPaths.set(Number(match[1]), {
         kind,
-        path: PATH_READERS[kind](
-          parsed.charAt(match.index - 1),
+        named: PATH_READERS[kind](
+          parsed.slice(lineStart, match.index).replaceAll(TAG, ""),
           parsed.slice(match.index + match[0].length).replaceAll(TAG, ""),
         ),
       });
@@ -553,17 +618,27 @@ export function variablePaths(markdown: string): VariablePath[] {
 
   return occurrences.flatMap((occurrence, position) => {
     const variable = occurrence[1];
-    const { path, kind } = parsedPaths.get(position) ?? {
+    const { named, kind } = parsedPaths.get(position) ?? {
       kind: "text",
-      path: pathInText(
-        markdown.charAt(occurrence.index - 1),
+      named: pathInText(
+        markdown.slice(
+          markdown.lastIndexOf("\n", occurrence.index) + 1,
+          occurrence.index,
+        ),
         markdown.slice(occurrence.index + occurrence[0].length),
       ),
     };
 
-    return path === undefined || !isPathVariable(variable)
+    return named === undefined || !isPathVariable(variable)
       ? []
-      : [{ variable, path, line: lineAt(markdown, occurrence.index), kind }];
+      : [
+          {
+            variable,
+            ...named,
+            line: lineAt(markdown, occurrence.index),
+            kind,
+          },
+        ];
   });
 }
 
@@ -615,7 +690,7 @@ export function variablePathProblems(
   const { root } = plugin;
 
   return variablePaths(markdown).flatMap(
-    ({ variable, path: named, line, kind }) => {
+    ({ variable, path: named, knownPath, line, kind }) => {
       if (!substitutes(path, variable)) {
         return [];
       }
@@ -644,7 +719,7 @@ export function variablePathProblems(
         );
       }
 
-      const absent = stepsTo(kind === "link" ? named : knownPart(named))
+      const absent = stepsTo(knownPath)
         .map((step) => absence(plugin, step))
         .find((reason) => reason !== undefined);
 

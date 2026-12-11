@@ -291,7 +291,7 @@ describe("linkProblems", () => {
         linkProblems(
           installedPlugin(root),
           "README.md",
-          "[gone](gone.md)\n\n[out](../x.md)\n",
+          "[gone](gone.md)\n\n[out](../x.md)\n\n[through a file](README.md/gone.md)\n",
         ),
       ).toEqual([
         {
@@ -305,6 +305,12 @@ describe("linkProblems", () => {
           line: 3,
           message:
             "links to ../x.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
+        },
+        {
+          path: "README.md",
+          line: 5,
+          message:
+            "links to README.md/gone.md, which does not exist. Fix the path or remove the link.",
         },
       ]);
     } finally {
@@ -364,7 +370,14 @@ describe("variablePaths", () => {
       "[unused]: ${CLAUDE_PLUGIN_ROOT}/references/unused.md",
     ].join("\n");
 
-    expect(variablePaths(markdown)).toEqual([
+    expect(
+      variablePaths(markdown).map(({ variable, path, line, kind }) => ({
+        variable,
+        path,
+        line,
+        kind,
+      })),
+    ).toEqual([
       {
         variable: "CLAUDE_SKILL_DIR",
         path: "/scripts/run.sh",
@@ -482,7 +495,8 @@ describe("variablePaths", () => {
       "bun ${CLAUDE_PLUGIN_ROOT}/scripts/render\\ chart.ts --out=chart.svg",
       'cat "${CLAUDE_PLUGIN_ROOT}/notes/\\"draft\\".md" ${CLAUDE_PLUGIN_ROOT}/\'my notes\'.md && ls',
       "python3 -c 'open(\"${CLAUDE_PLUGIN_ROOT}/data.json\")'",
-      "# Run ${CLAUDE_PLUGIN_ROOT}/scripts/check.sh's twin.",
+      "# Don't run ${CLAUDE_PLUGIN_ROOT}/scripts/check.sh's twin.",
+      'tool "--config=${CLAUDE_PLUGIN_ROOT}/my config.json"',
       "```",
     ].join("\n");
 
@@ -495,6 +509,33 @@ describe("variablePaths", () => {
       { path: "/my notes.md", line: 4 },
       { path: "/data.json", line: 5 },
       { path: "/scripts/check.sh", line: 6 },
+      { path: "/my config.json", line: 7 },
+    ]);
+  });
+
+  test("leaves a quoted or escaped glob in code literal, and a placeholder or variable open", () => {
+    const markdown = [
+      "```bash",
+      'cat "${CLAUDE_PLUGIN_ROOT}/docs/file[1].md" ${CLAUDE_PLUGIN_ROOT}/docs/\\*.md',
+      'ls ${CLAUDE_PLUGIN_ROOT}/docs/*.md "${CLAUDE_PLUGIN_ROOT}/skills/<name>/SKILL.md"',
+      'bun "${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.ts"',
+      "```",
+      "Any of ${CLAUDE_PLUGIN_ROOT}/docs/*.md, or [a list](${CLAUDE_PLUGIN_ROOT}/docs/list%5B1%5D.md).",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, knownPath }) => ({
+        path,
+        knownPath,
+      })),
+    ).toEqual([
+      { path: "/docs/file[1].md", knownPath: "/docs/file[1].md" },
+      { path: "/docs/*.md", knownPath: "/docs/*.md" },
+      { path: "/docs/*.md", knownPath: "/docs/" },
+      { path: "/skills/<name>/SKILL.md", knownPath: "/skills/" },
+      { path: "/scripts/$NAME.ts", knownPath: "/scripts/" },
+      { path: "/docs/*.md", knownPath: "/docs/" },
+      { path: "/docs/list[1].md", knownPath: "/docs/list[1].md" },
     ]);
   });
 
@@ -662,6 +703,7 @@ describe("variablePathProblems", () => {
             '`cat "${CLAUDE_PLUGIN_ROOT}/references"/gone.md`',
             "See [the guide](${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md).",
             "See [a list](${CLAUDE_PLUGIN_ROOT}/references/list%5B1%5D.md).",
+            "Read ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md.",
           ].join("\n"),
         ),
       ).toEqual([
@@ -694,6 +736,12 @@ describe("variablePathProblems", () => {
           line: 7,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/references/list[1].md, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 8,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md, which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {
