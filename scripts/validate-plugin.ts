@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
@@ -34,12 +34,18 @@ export interface LinkTarget {
 /** The plugin at a root, with the paths an install of it holds. */
 export interface InstalledPlugin {
   root: string;
-  /** The root with every link in it resolved. */
-  realRoot: string;
   /** Relative to the root, each file a commit could carry. */
   files: Set<string>;
   /** Relative to the root: "" for the root, then each folder above a file. */
   folders: Set<string>;
+  /** Relative to the root, each of those files that is a symbolic link. */
+  links: Set<string>;
+}
+
+/** A stretch of text, and how to read the paths in it. */
+interface Passage {
+  text: string;
+  kind: PathKind;
 }
 
 /** Why the installed plugin lacks a path inside its root. */
@@ -257,60 +263,63 @@ export function installedPlugin(root: string): InstalledPlugin {
     }
   }
 
-  return { root, realRoot: realpathSync(root), files, folders };
+  const links = new Set(
+    [...files].filter((file) =>
+      lstatSync(join(root, file), { throwIfNoEntry: false })?.isSymbolicLink(),
+    ),
+  );
+
+  return { root, files, folders, links };
 }
 
 /**
- * Why the installed plugin cannot open a path, if it cannot. The path
- * opens one part at a time from a folder in the plugin, as a file system
- * opens it: each part has to ship, a link opens its target, which has to
- * ship and stay in the plugin too, and a ".." leaves the folder a link
- * points to.
+ * Why the installed plugin cannot open a path inside its root, if it
+ * cannot. The path opens one part at a time, as a command opens it, so
+ * each part before the last is a folder that has to exist and ship, the
+ * one before a ".." included.
  */
 function openingProblem(
-  { realRoot, files, folders }: InstalledPlugin,
+  { root, files, folders, links }: InstalledPlugin,
   from: string,
   path: string,
-): PathProblem | undefined {
-  const parts = path.split("/").filter((part) => part !== "" && part !== ".");
-  const isShipped = (real: string) => {
-    const fromRoot = relative(realRoot, real);
+): Absence | undefined {
+  const parts = path.split("/").filter((part) => part !== "");
 
-    return files.has(fromRoot) || folders.has(fromRoot);
-  };
-  let current = realpathSync(from);
-
-  for (const [index, part] of parts.entries()) {
-    // current is a real path, so a ".." leaves the folder a link points to.
-    const entry = join(current, part);
+  for (const index of parts.keys()) {
+    const step = join(from, ...parts.slice(0, index + 1));
+    const fromRoot = relative(root, step);
     const isFolder = index < parts.length - 1 || path.endsWith("/");
 
-    if (!isInside(realRoot, entry)) {
-      return "outside";
-    }
-
-    // existsSync follows links, and fails on a broken one.
-    if (!existsSync(entry) || (isFolder && !statSync(entry).isDirectory())) {
+    // existsSync fails on a path through a file.
+    if (!existsSync(step) || (isFolder && !statSync(step).isDirectory())) {
       return "missing";
     }
 
-    // The entry itself, then its target when it is a link.
-    if (!isShipped(entry)) {
+    if (!files.has(fromRoot) && !folders.has(fromRoot)) {
       return "uncommitted";
     }
 
-    current = realpathSync(entry);
-
-    if (!isInside(realRoot, current)) {
-      return "outside";
-    }
-
-    if (!isShipped(current)) {
-      return "uncommitted";
+    // symbolicLinkProblems reports the link, so the check ends there.
+    if (links.has(fromRoot)) {
+      return undefined;
     }
   }
 
   return undefined;
+}
+
+/**
+ * Fleet plugins ship plain files: an install copies the plugin into a
+ * cache, and the path checks read each path as written.
+ */
+export function symbolicLinkProblems({
+  links,
+}: InstalledPlugin): PluginProblem[] {
+  return [...links].map((path) => ({
+    path,
+    message:
+      "is a symbolic link. Fleet plugins ship plain files, so replace it with the file or folder it points to.",
+  }));
 }
 
 /** Whether Claude Code substitutes this variable in this Markdown file. */
@@ -534,10 +543,11 @@ function shellWord(text: string, wordEnd: string): NamedPath {
  * The path code names right after a variable, given the line before the
  * variable. Code reads as a shell reads it, so a quote opened earlier in
  * the word, as in "--config=${CLAUDE_PLUGIN_ROOT}/my config.json", an
- * escaped space or an escaped line break keeps the path whole. A quote
- * right before the variable opens the innermost string, as in code a
- * shell passes on: python3 -c 'open("${CLAUDE_PLUGIN_ROOT}/data.json")'.
- * A comment reads as prose.
+ * escaped space or an escaped line break keeps the path whole. Inside a
+ * quote, a quote right before the variable opens the innermost string, as
+ * in code a shell passes on:
+ * python3 -c 'open("${CLAUDE_PLUGIN_ROOT}/data.json")'. A comment reads
+ * as prose.
  */
 function pathInCode(
   lineBefore: string,
@@ -552,7 +562,10 @@ function pathInCode(
     return pathInText(lineBefore, after);
   }
 
-  const quote = previous === '"' || previous === "'" ? previous : lineQuote;
+  const quote =
+    lineQuote !== "" && (previous === '"' || previous === "'")
+      ? previous
+      : lineQuote;
   const quoted =
     quote === "" ? undefined : shellWord(`${quote}${joined}`, wordEnd);
   // A quote that does not close on its line ends the word.
@@ -574,17 +587,24 @@ const PATH_READERS: Record<
   link: pathInDestination,
 };
 
-/** Each string in a YAML value, nested ones included. */
-function yamlStrings(value: unknown): string[] {
+/**
+ * Each string in a YAML value, nested ones included. An alias shares the
+ * object it names, so each object is read once, a cycle included.
+ */
+function yamlStrings(value: unknown, seen = new Set<object>()): string[] {
   if (typeof value === "string") {
     return [value];
   }
 
-  if (Array.isArray(value)) {
-    return value.flatMap((item: unknown) => yamlStrings(item));
+  if (typeof value !== "object" || value === null || seen.has(value)) {
+    return [];
   }
 
-  return isRecord(value) ? Object.values(value).flatMap(yamlStrings) : [];
+  seen.add(value);
+
+  const items: unknown[] = Array.isArray(value) ? value : Object.values(value);
+
+  return items.flatMap((item) => yamlStrings(item, seen));
 }
 
 const onItsOwnLines = (children: string) => `\n${children}\n`;
@@ -593,11 +613,8 @@ const onItsOwnLines = (children: string) => `\n${children}\n`;
  * The text of a Markdown document as a parser reads it, each block on
  * lines of its own, and the code and link destinations it sets aside.
  */
-function parsedText(markdown: string): {
-  text: string;
-  chunks: { text: string; kind: PathKind }[];
-} {
-  const chunks: { text: string; kind: PathKind }[] = [];
+function parsedText(markdown: string): { text: string; chunks: Passage[] } {
+  const chunks: Passage[] = [];
   const titles: string[] = [];
   const setAside = (text: string, kind: PathKind) => {
     chunks.push({ text, kind });
@@ -695,8 +712,8 @@ export function variablePaths(markdown: string): VariablePath[] {
 
   collect(text, "text");
   chunks.forEach((chunk) => collect(chunk.text, chunk.kind));
-  frontmatterStrings(FRONTMATTER.exec(tagged)?.[1]).forEach((value) =>
-    collect(value, "text"),
+  frontmatterPassages(FRONTMATTER.exec(tagged)?.[1]).forEach((passage) =>
+    collect(passage.text, passage.kind),
   );
 
   return occurrences.flatMap((occurrence, position) => {
@@ -726,19 +743,31 @@ export function variablePaths(markdown: string): VariablePath[] {
 }
 
 /**
- * The strings of YAML frontmatter, or none when it does not parse
- * (frontmatterProblems reports that).
+ * The strings of YAML frontmatter, each with how to read it, or none when
+ * it does not parse (frontmatterProblems reports that). An allowed-tools
+ * rule holds a command, so it reads as code.
  */
-function frontmatterStrings(frontmatter: string | undefined): string[] {
+function frontmatterPassages(frontmatter: string | undefined): Passage[] {
   if (frontmatter === undefined) {
     return [];
   }
 
+  let fields: unknown;
+
   try {
-    return yamlStrings(Bun.YAML.parse(frontmatter));
+    fields = Bun.YAML.parse(frontmatter);
   } catch {
     return [];
   }
+
+  return isRecord(fields)
+    ? Object.entries(fields).flatMap(([key, value]) =>
+        yamlStrings(value).map((text) => ({
+          text,
+          kind: key === "allowed-tools" ? ("code" as const) : ("text" as const),
+        })),
+      )
+    : yamlStrings(fields).map((text) => ({ text, kind: "text" as const }));
 }
 
 /**
@@ -1042,6 +1071,7 @@ export async function validatePlugin(root: string): Promise<{
   return {
     checked: markdownPaths.length + hooksPaths.length + manifestPaths.length,
     problems: [
+      ...symbolicLinkProblems(plugin),
       ...markdownProblems.flat(),
       ...(await jsonProblems(hooksPaths, hooksProblems)),
       ...(await jsonProblems(manifestPaths, manifestProblems)),

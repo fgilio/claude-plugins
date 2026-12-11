@@ -8,6 +8,7 @@ import {
   brokenLinkTargets,
   frontmatterProblems,
   hooksProblems,
+  symbolicLinkProblems,
   installedPlugin,
   linkProblems,
   linkTargets,
@@ -345,40 +346,34 @@ describe("linkProblems", () => {
     }
   });
 
-  test("opens the target of a symbolic link, which has to ship too", async () => {
+  test("reports each symbolic link once, and checks no path past it", async () => {
     const repository = await gitRepo({
       "plugin/.gitignore": "*.local.md\n",
       "plugin/references/guide.md": "",
-      "plugin/notes.local.md": "",
       "shared/notes.md": "",
     });
     const root = join(repository, "plugin");
 
     await symlink("references", join(root, "docs"));
     await symlink("../shared/notes.md", join(root, "shared.md"));
-    await symlink("notes.local.md", join(root, "notes.md"));
     await symlink("references/guide.md", join(root, "guide.local.md"));
 
     try {
+      const plugin = installedPlugin(root);
+      const message =
+        "is a symbolic link. Fleet plugins ship plain files, so replace it with the file or folder it points to.";
+
+      expect(symbolicLinkProblems(plugin)).toEqual([
+        { path: "docs", message },
+        { path: "shared.md", message },
+      ]);
       expect(
         linkProblems(
-          installedPlugin(root),
+          plugin,
           "README.md",
-          "[guide](docs/guide.md) [shared](shared.md) [notes](notes.md) [alias](guide.local.md)",
+          "[guide](docs/guide.md) [shared](shared.md) [alias](guide.local.md)",
         ),
       ).toEqual([
-        {
-          path: "README.md",
-          line: 1,
-          message:
-            "links to shared.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
-        },
-        {
-          path: "README.md",
-          line: 1,
-          message:
-            "links to notes.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
-        },
         {
           path: "README.md",
           line: 1,
@@ -388,18 +383,11 @@ describe("linkProblems", () => {
       ]);
       expect(
         variablePathProblems(
-          installedPlugin(root),
+          plugin,
           "commands/release.md",
-          "Read ${CLAUDE_PLUGIN_ROOT}/docs/guide.md and ${CLAUDE_PLUGIN_ROOT}/docs/gone.md.",
+          "Read ${CLAUDE_PLUGIN_ROOT}/docs/guide.md.",
         ),
-      ).toEqual([
-        {
-          path: "commands/release.md",
-          line: 1,
-          message:
-            "names ${CLAUDE_PLUGIN_ROOT}/docs/gone.md, which does not exist. Fix the path or remove it.",
-        },
-      ]);
+      ).toEqual([]);
     } finally {
       await rm(repository, { recursive: true, force: true });
     }
@@ -442,7 +430,7 @@ describe("variablePaths", () => {
         variable: "CLAUDE_SKILL_DIR",
         path: "/scripts/run.sh",
         line: 3,
-        kind: "text",
+        kind: "code",
       },
       {
         variable: "CLAUDE_PLUGIN_ROOT",
@@ -564,6 +552,7 @@ describe("variablePaths", () => {
       "```",
       "```",
       "${CLAUDE_PLUGIN_ROOT}/scripts/check.ts:12, then",
+      'cat ""${CLAUDE_PLUGIN_ROOT}/README.md "other"',
       "```",
     ].join("\n");
 
@@ -581,6 +570,7 @@ describe("variablePaths", () => {
       { path: "/docs/next.md", line: 8 },
       { path: "/notes/my file.md", line: 11 },
       { path: "/scripts/check.ts", line: 14 },
+      { path: "/README.md", line: 15 },
     ]);
   });
 
@@ -614,7 +604,9 @@ describe("variablePaths", () => {
   test("reads frontmatter as YAML decodes it, and as written when it does not parse", () => {
     const decoded = [
       "---",
-      'allowed-tools: "Bash(\\"${CLAUDE_SKILL_DIR}/scripts/run.sh\\" *)"',
+      "allowed-tools:",
+      '  - "Bash(\\"${CLAUDE_SKILL_DIR}/scripts/run.sh\\" *)"',
+      "  - Bash(cat ${CLAUDE_SKILL_DIR}/notes\\ draft.md)",
       "hooks:",
       "  - Bash(${CLAUDE_PLUGIN_ROOT}/scripts/check.sh:*)",
       "---",
@@ -626,10 +618,23 @@ describe("variablePaths", () => {
         ({ path, line }) => ({ path, line }),
       ),
     ).toEqual([
-      { path: "/scripts/run.sh", line: 2 },
-      { path: "/scripts/check.sh", line: 4 },
+      { path: "/scripts/run.sh", line: 3 },
+      { path: "/notes draft.md", line: 4 },
+      { path: "/scripts/check.sh", line: 6 },
       { path: "/a.md", line: 3 },
     ]);
+  });
+
+  test("reads each YAML object once, however many aliases name it, a cycle included", () => {
+    const markdown = [
+      "---",
+      'paths: &paths ["Bash(\\"${CLAUDE_PLUGIN_ROOT}/a.md\\")"]',
+      "again: [*paths, *paths]",
+      "loop: &loop [*loop, *paths]",
+      "---",
+    ].join("\n");
+
+    expect(variablePaths(markdown).map(({ path }) => path)).toEqual(["/a.md"]);
   });
 });
 
@@ -776,6 +781,7 @@ describe("variablePathProblems", () => {
             "See [the guide](${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md).",
             "See [a list](${CLAUDE_PLUGIN_ROOT}/references/list%5B1%5D.md).",
             "Read ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md.",
+            "List ${CLAUDE_PLUGIN_ROOT}/references/guide.md/. here.",
           ].join("\n"),
         ),
       ).toEqual([
@@ -815,58 +821,11 @@ describe("variablePathProblems", () => {
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md, which does not exist. Fix the path or remove it.",
         },
-      ]);
-    } finally {
-      await rm(repository, { recursive: true, force: true });
-    }
-  });
-
-  test("opens a path through symbolic links as a file system does", async () => {
-    const repository = await gitRepo({
-      ...PLUGIN,
-      "plugin/.gitignore": "/docs\n",
-    });
-    const root = join(repository, "plugin");
-
-    await symlink("skills/demo/scripts", join(root, "tools"));
-    await symlink("references", join(root, "docs"));
-
-    try {
-      expect(
-        variablePathProblems(
-          installedPlugin(root),
-          "commands/release.md",
-          [
-            "Run ${CLAUDE_PLUGIN_ROOT}/tools/run.sh, not ${CLAUDE_PLUGIN_ROOT}/tools/../references/guide.md.",
-            "Read ${CLAUDE_PLUGIN_ROOT}/docs/guide.md.",
-          ].join("\n"),
-        ),
-      ).toEqual([
         {
-          path: "commands/release.md",
-          line: 1,
+          path,
+          line: 9,
           message:
-            "names ${CLAUDE_PLUGIN_ROOT}/tools/../references/guide.md, which does not exist. Fix the path or remove it.",
-        },
-        {
-          path: "commands/release.md",
-          line: 2,
-          message:
-            "names ${CLAUDE_PLUGIN_ROOT}/docs/guide.md, which git leaves out of the plugin. Commit the file, fix the path or remove it.",
-        },
-      ]);
-      expect(
-        linkProblems(
-          installedPlugin(root),
-          "README.md",
-          "[guide](docs/guide.md)",
-        ),
-      ).toEqual([
-        {
-          path: "README.md",
-          line: 1,
-          message:
-            "links to docs/guide.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
+            "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/., which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {
@@ -1121,10 +1080,29 @@ describe("validatePlugin", () => {
       "node_modules/dep/README.md": "[gone](gone.md)\n",
     });
 
+    await symlink("README.md", join(root, "GUIDE.md"));
+
     try {
       expect(await validatePlugin(root)).toEqual({
-        checked: 9,
+        checked: 10,
         problems: [
+          {
+            path: "GUIDE.md",
+            message:
+              "is a symbolic link. Fleet plugins ship plain files, so replace it with the file or folder it points to.",
+          },
+          {
+            path: "GUIDE.md",
+            line: 1,
+            message:
+              "links to gone.md, which does not exist. Fix the path or remove the link.",
+          },
+          {
+            path: "GUIDE.md",
+            line: 1,
+            message:
+              "links to ../out.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
+          },
           {
             path: "README.md",
             line: 1,
