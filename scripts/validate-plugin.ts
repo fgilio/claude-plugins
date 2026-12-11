@@ -4,13 +4,14 @@
 // SKILL.md whose frontmatter does not parse (the skill is skipped without
 // an error), a name that differs from its directory, a multi-line or
 // missing description, a flag that is not a boolean, a hooks.json of the
-// wrong shape, and a relative Markdown link to a missing file.
+// wrong shape, and a relative Markdown link to a missing file or to a file
+// outside the repository.
 //
 // Usage: bun scripts/validate-plugin.ts [repository]
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks.
-import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
 import { lineAt } from "./markdown-source";
@@ -131,35 +132,82 @@ function decodeLinkPath(path: string): string {
 }
 
 /**
- * Relative link targets in a Markdown file that point at no file. A target
- * starting with "/" resolves from the repository root, as GitHub renders it.
+ * The file a relative link target names. A target starting with "/"
+ * resolves from the repository root, as GitHub renders it. A URL or an
+ * anchor names none.
  */
+function linkedFile(
+  root: string,
+  path: string,
+  target: string,
+): string | undefined {
+  if (
+    target === "" ||
+    /^[a-z][a-z0-9+.-]*:/i.test(target) ||
+    target.startsWith("#") ||
+    target.startsWith("//")
+  ) {
+    return undefined;
+  }
+
+  const file = decodeLinkPath(target.split(/[?#]/)[0] ?? "");
+
+  return file.startsWith("/")
+    ? join(root, file)
+    : join(root, dirname(path), file);
+}
+
+function isOutside(path: string, folder: string): boolean {
+  const fromFolder = relative(folder, path);
+
+  return (
+    fromFolder === ".." ||
+    fromFolder.startsWith(`..${sep}`) ||
+    isAbsolute(fromFolder)
+  );
+}
+
+/** Relative link targets inside the repository that point at no file. */
 export function missingLinkTargets(
   root: string,
   path: string,
   markdown: string,
 ): LinkTarget[] {
   const isMissing = (target: string): boolean => {
-    if (
-      target === "" ||
-      /^[a-z][a-z0-9+.-]*:/i.test(target) ||
-      target.startsWith("#") ||
-      target.startsWith("//")
-    ) {
-      return false;
-    }
+    const file = linkedFile(root, path, target);
 
-    const file = decodeLinkPath(target.split(/[?#]/)[0] ?? "");
-    const resolved = file.startsWith("/")
-      ? join(root, file)
-      : join(root, dirname(path), file);
-
-    return !existsSync(resolved);
+    return file !== undefined && !isOutside(file, root) && !existsSync(file);
   };
 
   return linkTargets(markdown, isMissing).filter(({ target }) =>
     isMissing(target),
   );
+}
+
+/**
+ * Relative link targets that leave the repository, directly or through a
+ * symlink. Install copies the repository alone, so these break there.
+ */
+export function outsideLinkTargets(
+  root: string,
+  path: string,
+  markdown: string,
+): LinkTarget[] {
+  const realRoot = realpathSync(root);
+  const leaves = (target: string): boolean => {
+    const file = linkedFile(root, path, target);
+
+    if (file === undefined) {
+      return false;
+    }
+
+    return (
+      isOutside(file, root) ||
+      (existsSync(file) && isOutside(realpathSync(file), realRoot))
+    );
+  };
+
+  return linkTargets(markdown, leaves).filter(({ target }) => leaves(target));
 }
 
 export function frontmatterProblems(path: string, markdown: string): string[] {
@@ -333,14 +381,19 @@ export async function validatePlugin(root: string): Promise<{
       const isSkill = /^skills\/[^/]+\/SKILL\.md$/.test(path);
 
       return [
-        ...missingLinkTargets(root, path, markdown).map(
-          ({ target, line }): PluginProblem => {
-            const message = `links to ${target}, which does not exist. Fix the path or remove the link.`;
-
-            return line === undefined
-              ? { path, message }
-              : { path, line, message };
-          },
+        ...missingLinkTargets(root, path, markdown).map(({ target, line }) =>
+          linkProblem(
+            path,
+            line,
+            `links to ${target}, which does not exist. Fix the path or remove the link.`,
+          ),
+        ),
+        ...outsideLinkTargets(root, path, markdown).map(({ target, line }) =>
+          linkProblem(
+            path,
+            line,
+            `links to ${target}, outside the repository, which install copies alone. Move the file into the repository or link to its URL.`,
+          ),
         ),
         ...(isSkill ? frontmatterProblems(path, markdown) : []).map(
           (message) => ({ path, message }),
@@ -362,6 +415,14 @@ export async function validatePlugin(root: string): Promise<{
     checked: markdownPaths.length + hooksPaths.length,
     problems: [...markdownProblems.flat(), ...hookProblems.flat()],
   };
+}
+
+function linkProblem(
+  path: string,
+  line: number | undefined,
+  message: string,
+): PluginProblem {
+  return line === undefined ? { path, message } : { path, line, message };
 }
 
 /**
