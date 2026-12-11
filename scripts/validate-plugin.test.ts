@@ -961,7 +961,7 @@ describe("variablePaths", () => {
       })),
     ).toEqual([
       { path: "/scripts/*.ts", knownPath: "/scripts/", kind: "text" },
-      { path: "/scripts/*.ts", knownPath: "/scripts/*.ts", kind: "shell" },
+      { path: "/scripts/*.ts", knownPath: "/scripts/*.ts", kind: "hook" },
     ]);
     expect(
       variablePaths(aliased).map(({ path, line, kind }) => ({
@@ -971,9 +971,9 @@ describe("variablePaths", () => {
       })),
     ).toEqual([
       { path: "/README.md", line: 2, kind: "text" },
-      { path: "/README.md,old", line: 2, kind: "shell" },
+      { path: "/README.md,old", line: 2, kind: "hook" },
       { path: "/docs/a.md", line: 4, kind: "text" },
-      { path: "/docs/a.md,old", line: 4, kind: "shell" },
+      { path: "/docs/a.md,old", line: 4, kind: "hook" },
     ]);
   });
 
@@ -1010,7 +1010,7 @@ describe("variablePaths", () => {
     ).toEqual([
       { path: "/bin/tool", kind: "literal" },
       { path: "/notes/a b.md,old", kind: "literal" },
-      { path: "/notes/shell file.md", kind: "shell" },
+      { path: "/notes/shell file.md", kind: "hook" },
       { path: "/notes/script file.md", kind: "shell" },
       { path: '/notes/shared file.md"', kind: "literal" },
       { path: "/notes/shared file.md", kind: "shell" },
@@ -1240,6 +1240,53 @@ describe("hookPathProblems", () => {
 });
 
 describe("hookCommandPaths", () => {
+  test("reads a braced variable in a shell-form hook only where its shell expands it", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              "echo ok # see ${CLAUDE_PLUGIN_ROOT}/removed.md",
+              "echo '${CLAUDE_PLUGIN_ROOT}/quoted.md'",
+              'cat "${CLAUDE_PLUGIN_ROOT}/scripts/real.sh"',
+              "sh -c 'cat ${CLAUDE_PLUGIN_ROOT}/scripts/inner.sh'",
+            ].map(commandHook),
+          },
+          {
+            hooks: [
+              {
+                type: "command",
+                command: "echo",
+                args: ["'${CLAUDE_PLUGIN_ROOT}/written.md'"],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const markdown = [
+      "---",
+      "hooks:",
+      "  SessionStart:",
+      "    - hooks:",
+      "        - type: command",
+      "          command: echo '${CLAUDE_PLUGIN_ROOT}/frontmatter.md'",
+      "---",
+      "```bash",
+      "echo '${CLAUDE_PLUGIN_ROOT}/body.md'",
+      "```",
+    ].join("\n");
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/scripts/real.sh",
+      "/scripts/inner.sh",
+      "/written.md'",
+    ]);
+    expect(variablePaths(markdown).map(({ path }) => path)).toEqual([
+      "/body.md",
+    ]);
+  });
+
   test("leaves a shell-form PowerShell command unread, in hooks.json and in frontmatter", () => {
     const command = "& '${CLAUDE_PLUGIN_ROOT}/docs/report''s guide.md'";
     const json = JSON.stringify({
@@ -2167,10 +2214,10 @@ describe("validatePlugin", () => {
       "README.md":
         "See [the skill](skills/demo/SKILL.md), [gone](gone.md) and [out](../out.md).\n",
       "agents/reviewer.md": "Read ${CLAUDE_PLUGIN_ROOT}/gone.md.\n",
-      "commands/release.md": "Run ${CLAUDE_PLUGIN_ROOT}/scripts/gone.sh.\n",
+      "commands/release.MD": "Run ${CLAUDE_PLUGIN_ROOT}/scripts/gone.sh.\n",
       "docs/notes.md": "Only components name ${CLAUDE_PLUGIN_ROOT}/gone.md.\n",
       "skills/demo/SKILL.md": skill("name: demo\ndescription: Does it."),
-      "skills/other/SKILL.md": skill("name: demo\ndescription: Does it."),
+      "skills/other/Skill.md": skill("name: demo\ndescription: Does it."),
       "skills/other/reference.md": skill("name: whatever"),
       "hooks/hooks.json":
         '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/gone.sh"}]}]}}',
@@ -2207,13 +2254,13 @@ describe("validatePlugin", () => {
               "names ${CLAUDE_PLUGIN_ROOT}/gone.md, which does not exist. Fix the path or remove it.",
           },
           {
-            path: "commands/release.md",
+            path: "commands/release.MD",
             line: 1,
             message:
               "names ${CLAUDE_PLUGIN_ROOT}/scripts/gone.sh, which does not exist. Fix the path or remove it.",
           },
           {
-            path: "skills/other/SKILL.md",
+            path: "skills/other/Skill.md",
             message:
               'sets name to "demo". Set it to "other", the name of its directory.',
           },

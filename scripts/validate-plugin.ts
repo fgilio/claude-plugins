@@ -80,10 +80,11 @@ export interface VariablePath extends NamedPath {
 }
 
 /**
- * Prose and frontmatter values, a code span or block, a shell block, or a
- * link or image destination.
+ * Prose and frontmatter values, a code span or block, a shell block, a
+ * shell-form hook command, a link or image destination, or an exec-form
+ * argument.
  */
-type PathKind = "text" | "code" | "shell" | "link" | "literal";
+type PathKind = "text" | "code" | "shell" | "hook" | "link" | "literal";
 
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
@@ -105,10 +106,12 @@ const COMPONENT_HOMES: Record<string, string> = {
   hooks: "hooks/hooks.json",
 };
 
-const SKILL_FILE = /^skills\/[^/]+\/SKILL\.md$/;
+// Claude Code matches a skill's SKILL.md and a component's .md in any case.
+const SKILL_FILE = /^skills\/[^/]+\/SKILL\.md$/i;
 
 /** Markdown that Claude Code loads as a skill, agent or command. */
-const COMPONENT_FILE = /^(?:skills\/[^/]+\/SKILL|(?:agents|commands)\/.+)\.md$/;
+const COMPONENT_FILE =
+  /^(?:skills\/[^/]+\/SKILL|(?:agents|commands)\/.+)\.md$/i;
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
@@ -1308,6 +1311,7 @@ const PATH_READERS: Record<
   text: pathInText,
   code: (textBefore, after) => pathInCode(textBefore, after, "code"),
   shell: (textBefore, after) => pathInCode(textBefore, after, "shell"),
+  hook: (textBefore, after) => pathInCode(textBefore, after, "shell"),
   link: pathInDestination,
   literal: pathInLiteral,
 };
@@ -1543,20 +1547,22 @@ function withTags(source: string, occurrences: RegExpExecArray[]): string {
 
 /**
  * Whether a variable, as the text spells it, reaches what reads the path.
- * Claude Code substitutes ${NAME} anywhere. A shell expands a bare
- * $CLAUDE_PLUGIN_ROOT outside single quotes and comments, in a command or
- * an unquoted heredoc body.
+ * Claude Code writes ${NAME} into Markdown and exec-form arguments. A
+ * shell-form hook gets no such writing, so its shell expands both
+ * spellings from the environment, as it expands a bare $CLAUDE_PLUGIN_ROOT
+ * anywhere: outside single quotes and comments, in a command or an
+ * unquoted heredoc body.
  */
 function reachesCommand(
   variable: string,
   kind: PathKind,
   textBefore: string,
 ): boolean {
-  if (variable.startsWith("${")) {
+  if (variable.startsWith("${") && kind !== "hook") {
     return true;
   }
 
-  if (kind !== "shell") {
+  if (kind !== "shell" && kind !== "hook") {
     return false;
   }
 
@@ -1590,7 +1596,10 @@ function passagePaths(
           ? "shell"
           : passageKind;
       // A shell reads a quote across lines, so it reads from the block start.
-      const start = kind === "shell" ? 0 : logicalLineStart(text, match.index);
+      const start =
+        kind === "shell" || kind === "hook"
+          ? 0
+          : logicalLineStart(text, match.index);
       const before = text.slice(start, match.index).replaceAll(TAG, "");
 
       paths.set(position, [
@@ -1827,7 +1836,7 @@ function commandHookPassages(hook: unknown): Passage[] {
   const args: unknown = hook["args"];
 
   if (!Array.isArray(args)) {
-    return isPowerShellHook(hook) ? [] : [{ text: command, kind: "shell" }];
+    return isPowerShellHook(hook) ? [] : [{ text: command, kind: "hook" }];
   }
 
   const script = execFormScript(command, args);
@@ -2049,7 +2058,7 @@ function frontmatterKind(
     return "text";
   }
 
-  return isPowerShellHook(holder) ? undefined : "shell";
+  return isPowerShellHook(holder) ? undefined : "hook";
 }
 
 /**
@@ -2406,7 +2415,7 @@ export async function validatePlugin(root: string): Promise<{
     filesGitWouldCommit(root, [pathspec]).filter(
       (path) => plugin.files.has(path) && !plugin.links.has(path),
     );
-  const markdownPaths = filesToRead("*.md");
+  const markdownPaths = filesToRead(":(icase)*.md");
   const hooksPaths = filesToRead("hooks/hooks.json");
   const manifestPaths = filesToRead(".claude-plugin/plugin.json");
   const marketplacePaths = filesToRead(".claude-plugin/marketplace.json");
