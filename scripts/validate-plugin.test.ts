@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import { captureOutput, gitRepo } from "./test-support";
@@ -344,6 +344,66 @@ describe("linkProblems", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("opens the target of a symbolic link, which has to ship too", async () => {
+    const repository = await gitRepo({
+      "plugin/.gitignore": "*.local.md\n",
+      "plugin/references/guide.md": "",
+      "plugin/notes.local.md": "",
+      "shared/notes.md": "",
+    });
+    const root = join(repository, "plugin");
+
+    await symlink("references", join(root, "docs"));
+    await symlink("../shared/notes.md", join(root, "shared.md"));
+    await symlink("notes.local.md", join(root, "notes.md"));
+    await symlink("references/guide.md", join(root, "guide.local.md"));
+
+    try {
+      expect(
+        linkProblems(
+          installedPlugin(root),
+          "README.md",
+          "[guide](docs/guide.md) [shared](shared.md) [notes](notes.md) [alias](guide.local.md)",
+        ),
+      ).toEqual([
+        {
+          path: "README.md",
+          line: 1,
+          message:
+            "links to shared.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
+        },
+        {
+          path: "README.md",
+          line: 1,
+          message:
+            "links to notes.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
+        },
+        {
+          path: "README.md",
+          line: 1,
+          message:
+            "links to guide.local.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
+        },
+      ]);
+      expect(
+        variablePathProblems(
+          installedPlugin(root),
+          "commands/release.md",
+          "Read ${CLAUDE_PLUGIN_ROOT}/docs/guide.md and ${CLAUDE_PLUGIN_ROOT}/docs/gone.md.",
+        ),
+      ).toEqual([
+        {
+          path: "commands/release.md",
+          line: 1,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/docs/gone.md, which does not exist. Fix the path or remove it.",
+        },
+      ]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("variablePaths", () => {
@@ -430,7 +490,7 @@ describe("variablePaths", () => {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/scripts/block.ts",
         line: 14,
-        kind: "code",
+        kind: "shell",
       },
       {
         variable: "CLAUDE_PLUGIN_ROOT",
@@ -497,6 +557,11 @@ describe("variablePaths", () => {
       "python3 -c 'open(\"${CLAUDE_PLUGIN_ROOT}/data.json\")'",
       "# Don't run ${CLAUDE_PLUGIN_ROOT}/scripts/check.sh's twin.",
       'tool "--config=${CLAUDE_PLUGIN_ROOT}/my config.json"',
+      "cat ${CLAUDE_PLUGIN_ROOT}/docs/report,final.md ${CLAUDE_PLUGIN_ROOT}/docs/\\",
+      "next.md",
+      "```",
+      "```",
+      "${CLAUDE_PLUGIN_ROOT}/scripts/check.ts:12, then",
       "```",
     ].join("\n");
 
@@ -510,6 +575,9 @@ describe("variablePaths", () => {
       { path: "/data.json", line: 5 },
       { path: "/scripts/check.sh", line: 6 },
       { path: "/my config.json", line: 7 },
+      { path: "/docs/report,final.md", line: 8 },
+      { path: "/docs/next.md", line: 8 },
+      { path: "/scripts/check.ts", line: 12 },
     ]);
   });
 
@@ -518,7 +586,7 @@ describe("variablePaths", () => {
       "```bash",
       'cat "${CLAUDE_PLUGIN_ROOT}/docs/file[1].md" ${CLAUDE_PLUGIN_ROOT}/docs/\\*.md',
       'ls ${CLAUDE_PLUGIN_ROOT}/docs/*.md "${CLAUDE_PLUGIN_ROOT}/skills/<name>/SKILL.md"',
-      'bun "${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.ts"',
+      'bun "${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.ts" "${CLAUDE_PLUGIN_ROOT}/docs/\\$file.md"',
       "```",
       "Any of ${CLAUDE_PLUGIN_ROOT}/docs/*.md, or [a list](${CLAUDE_PLUGIN_ROOT}/docs/list%5B1%5D.md).",
     ].join("\n");
@@ -534,6 +602,7 @@ describe("variablePaths", () => {
       { path: "/docs/*.md", knownPath: "/docs/" },
       { path: "/skills/<name>/SKILL.md", knownPath: "/skills/" },
       { path: "/scripts/$NAME.ts", knownPath: "/scripts/" },
+      { path: "/docs/$file.md", knownPath: "/docs/$file.md" },
       { path: "/docs/*.md", knownPath: "/docs/" },
       { path: "/docs/list[1].md", knownPath: "/docs/list[1].md" },
     ]);

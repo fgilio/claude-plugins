@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
@@ -34,6 +34,8 @@ export interface LinkTarget {
 /** The plugin at a root, with the paths an install of it holds. */
 export interface InstalledPlugin {
   root: string;
+  /** The root with every link in it resolved. */
+  realRoot: string;
   /** Relative to the root, each file a commit could carry. */
   files: Set<string>;
   /** Relative to the root: "" for the root, then each folder above a file. */
@@ -77,10 +79,10 @@ export interface VariablePath extends NamedPath {
 }
 
 /**
- * Prose and frontmatter values, code spans and blocks, or a link or image
- * destination.
+ * Prose and frontmatter values, a code span or block, a shell block, or a
+ * link or image destination.
  */
-type PathKind = "text" | "code" | "link";
+type PathKind = "text" | "code" | "shell" | "link";
 
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
@@ -126,6 +128,9 @@ const PATH_IN_TEXT = /^\/(?:<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!])*/;
  * variable.
  */
 const OPEN_PART = /[<*?{[$]/;
+
+/** The languages of a code block that a shell reads. */
+const SHELL_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh|console|shellsession)$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -258,26 +263,37 @@ export function installedPlugin(root: string): InstalledPlugin {
     }
   }
 
-  return { root, files, folders };
+  return { root, realRoot: realpathSync(root), files, folders };
 }
 
-/** Why the installed plugin lacks a path inside its root, if it does. */
-function absence(
-  { root, files, folders }: InstalledPlugin,
+/**
+ * Why the installed plugin cannot open a path inside its root, if it
+ * cannot. A link git carries opens its target, which has to ship too.
+ */
+function pathProblem(
+  { root, realRoot, files, folders }: InstalledPlugin,
   { path, isFolder }: PathStep,
-): Absence | undefined {
-  const fromRoot = relative(root, path);
-
-  if (folders.has(fromRoot) || (!isFolder && files.has(fromRoot))) {
-    return undefined;
-  }
-
-  // A path through a file does not exist either.
-  if (!existsSync(path)) {
+): PathProblem | undefined {
+  // existsSync follows links, and fails on a broken one or a path through a file.
+  if (!existsSync(path) || (isFolder && !statSync(path).isDirectory())) {
     return "missing";
   }
 
-  return isFolder && !statSync(path).isDirectory() ? "missing" : "uncommitted";
+  const target = realpathSync(path);
+
+  if (!isInside(realRoot, target)) {
+    return "outside";
+  }
+
+  if (lstatSync(path).isSymbolicLink() && !files.has(relative(root, path))) {
+    return "uncommitted";
+  }
+
+  const fromRoot = relative(realRoot, target);
+
+  return folders.has(fromRoot) || files.has(fromRoot)
+    ? undefined
+    : "uncommitted";
 }
 
 /** Whether Claude Code substitutes this variable in this Markdown file. */
@@ -322,7 +338,7 @@ export function brokenLinkTargets(
       : join(root, dirname(path), file);
 
     return isInside(root, resolved)
-      ? absence(plugin, { path: resolved, isFolder: file.endsWith("/") })
+      ? pathProblem(plugin, { path: resolved, isFolder: file.endsWith("/") })
       : "outside";
   };
 
@@ -350,7 +366,8 @@ const LINK_MESSAGES: Record<PathProblem, string> = {
   uncommitted: `${LEFT_OUT}. Commit the file, fix the path or remove the link.`,
 };
 
-const VARIABLE_MESSAGES: Record<Absence, string> = {
+const VARIABLE_MESSAGES: Record<PathProblem, string> = {
+  outside: `${OUTSIDE_PLUGIN}, so move the file in.`,
   missing: "which does not exist. Fix the path or remove it.",
   uncommitted: `${LEFT_OUT}. Commit the file, fix the path or remove it.`,
 };
@@ -439,26 +456,44 @@ function openQuoteAt(line: string): string {
 }
 
 /**
- * The shell word at the start of a line, up to the first space or mark
- * that ends a word or a path in other code. Quotes and escapes keep a
- * glob in it literal, while a placeholder such as <name> or another
- * variable leaves it open anywhere.
+ * The characters that end an unquoted word: a shell's own in a shell
+ * block, and the punctuation that ends a path in other code.
  */
-function shellWord(text: string): NamedPath {
-  const parts =
-    /'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!&\\]+)/y;
+const WORD_END = {
+  shell: String.raw`\s"'\x60()<>|;&\\`,
+  code: String.raw`\s"'\x60()\]<>|,;:#!&\\`,
+};
+
+/** A backslash escape that double quotes keep in a shell word. */
+const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
+
+/**
+ * The shell word at the start of a line, up to the first unquoted
+ * character in wordEnd. Quotes and escapes keep a glob or a "$" in it
+ * literal, while a placeholder such as <name>, an unquoted glob or a
+ * variable leaves it open.
+ */
+function shellWord(text: string, wordEnd: string): NamedPath {
+  const parts = new RegExp(
+    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>|[^${wordEnd}]+)`,
+    "y",
+  );
   let path = "";
   let open = -1;
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
     const [, single, double, escaped, plain] = part;
-    // In double quotes a backslash escapes only these characters.
     const literal =
-      single ?? double?.replace(/\\([\\"$`])/g, "$1") ?? escaped ?? plain ?? "";
+      single ??
+      double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") ??
+      escaped ??
+      plain ??
+      "";
+    // An escape counts as one character, as it does in the literal.
     const openAt =
-      escaped === undefined
-        ? literal.search(plain === undefined ? /[<$]/ : OPEN_PART)
-        : -1;
+      plain === undefined
+        ? (double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "_") ?? "").search(/[<$]/)
+        : plain.search(OPEN_PART);
 
     if (open === -1 && openAt !== -1) {
       open = path.length + openAt;
@@ -473,25 +508,33 @@ function shellWord(text: string): NamedPath {
 /**
  * The path code names right after a variable, given the line before the
  * variable. Code reads as a shell reads it, so a quote opened earlier in
- * the word, as in "--config=${CLAUDE_PLUGIN_ROOT}/my config.json", or an
- * escaped space keeps the path whole. A quote right before the variable
- * opens the innermost string, as in code a shell passes on:
- * python3 -c 'open("${CLAUDE_PLUGIN_ROOT}/data.json")'. A comment reads
- * as prose.
+ * the word, as in "--config=${CLAUDE_PLUGIN_ROOT}/my config.json", an
+ * escaped space or an escaped line break keeps the path whole. A quote
+ * right before the variable opens the innermost string, as in code a
+ * shell passes on: python3 -c 'open("${CLAUDE_PLUGIN_ROOT}/data.json")'.
+ * A comment reads as prose.
  */
-function pathInCode(lineBefore: string, after: string): NamedPath | undefined {
+function pathInCode(
+  lineBefore: string,
+  after: string,
+  wordEnd: string,
+): NamedPath | undefined {
   const lineQuote = openQuoteAt(lineBefore);
   const previous = lineBefore.slice(-1);
+  const joined = after.replaceAll("\\\n", "");
 
   if (lineQuote === "#") {
     return pathInText(lineBefore, after);
   }
 
   const quote = previous === '"' || previous === "'" ? previous : lineQuote;
-  const quoted = quote === "" ? undefined : shellWord(`${quote}${after}`);
+  const quoted =
+    quote === "" ? undefined : shellWord(`${quote}${joined}`, wordEnd);
   // A quote that does not close on its line ends the word.
   const word =
-    quoted === undefined || quoted.path === "" ? shellWord(after) : quoted;
+    quoted === undefined || quoted.path === ""
+      ? shellWord(joined, wordEnd)
+      : quoted;
 
   return word.path.startsWith("/") ? word : undefined;
 }
@@ -501,7 +544,8 @@ const PATH_READERS: Record<
   (lineBefore: string, after: string) => NamedPath | undefined
 > = {
   text: pathInText,
-  code: pathInCode,
+  code: (lineBefore, after) => pathInCode(lineBefore, after, WORD_END.code),
+  shell: (lineBefore, after) => pathInCode(lineBefore, after, WORD_END.shell),
   link: pathInDestination,
 };
 
@@ -522,19 +566,16 @@ const onItsOwnLines = (children: string) => `\n${children}\n`;
 
 /**
  * The text of a Markdown document as a parser reads it, each block on
- * lines of its own, with its code spans and blocks, and the destinations
- * of its links and images.
+ * lines of its own, and the code and link destinations it sets aside.
  */
 function parsedText(markdown: string): {
   text: string;
-  code: string[];
-  targets: string[];
+  chunks: { text: string; kind: PathKind }[];
 } {
-  const code: string[] = [];
-  const targets: string[] = [];
+  const chunks: { text: string; kind: PathKind }[] = [];
   const titles: string[] = [];
-  const setAside = (children: string) => {
-    code.push(children);
+  const setAside = (text: string, kind: PathKind) => {
+    chunks.push({ text, kind });
     return "\n";
   };
 
@@ -542,8 +583,12 @@ function parsedText(markdown: string): {
     heading: onItsOwnLines,
     paragraph: onItsOwnLines,
     blockquote: onItsOwnLines,
-    code: setAside,
-    codespan: setAside,
+    code: (children, meta) =>
+      setAside(
+        children,
+        SHELL_LANGUAGE.test(meta?.language ?? "") ? "shell" : "code",
+      ),
+    codespan: (children) => setAside(children, "code"),
     html: onItsOwnLines,
     list: onItsOwnLines,
     listItem: onItsOwnLines,
@@ -552,18 +597,18 @@ function parsedText(markdown: string): {
     th: onItsOwnLines,
     td: onItsOwnLines,
     link: (children, { href, title }) => {
-      targets.push(href);
+      chunks.push({ text: href, kind: "link" });
       titles.push(title ?? "");
       return children;
     },
     image: (children, { src, title }) => {
-      targets.push(src);
+      chunks.push({ text: src, kind: "link" });
       titles.push(title ?? "");
       return children;
     },
   });
 
-  return { text: [text, ...titles].join("\n"), code, targets };
+  return { text: [text, ...titles].join("\n"), chunks };
 }
 
 /**
@@ -590,7 +635,7 @@ export function variablePaths(markdown: string): VariablePath[] {
       `${source.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${source.slice(index)}`,
     markdown,
   );
-  const { text, code, targets } = parsedText(tagged.replace(FRONTMATTER, ""));
+  const { text, chunks } = parsedText(tagged.replace(FRONTMATTER, ""));
   const parsedPaths = new Map<
     number,
     { named: NamedPath | undefined; kind: PathKind }
@@ -610,8 +655,7 @@ export function variablePaths(markdown: string): VariablePath[] {
   };
 
   collect(text, "text");
-  code.forEach((chunk) => collect(chunk, "code"));
-  targets.forEach((target) => collect(target, "link"));
+  chunks.forEach((chunk) => collect(chunk.text, chunk.kind));
   frontmatterStrings(FRONTMATTER.exec(tagged)?.[1]).forEach((value) =>
     collect(value, "text"),
   );
@@ -708,7 +752,7 @@ export function variablePathProblems(
       ];
 
       if (!steps.every((step) => isInside(root, step.path))) {
-        return problem(`${OUTSIDE_PLUGIN}, so move the file in.`);
+        return problem(VARIABLE_MESSAGES.outside);
       }
 
       if (!steps.every((step) => isInside(folder, step.path))) {
@@ -720,7 +764,7 @@ export function variablePathProblems(
       }
 
       const absent = stepsTo(knownPath)
-        .map((step) => absence(plugin, step))
+        .map((step) => pathProblem(plugin, step))
         .find((reason) => reason !== undefined);
 
       return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
