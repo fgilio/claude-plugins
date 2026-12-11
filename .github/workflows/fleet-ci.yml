@@ -181,10 +181,11 @@ jobs:
         env:
           DISABLE_TELEMETRY: "1"
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
-        run: '"$RUNNER_TEMP/claude" plugin validate .'
+        run: bun .fleet/scripts/claude-plugin-validate.ts "$RUNNER_TEMP/claude"
       # claude plugin validate skips a skill whose frontmatter does not
-      # parse, and accepts a name that differs from its directory.
-      - name: Skills, hooks and relative links
+      # parse, accepts a name that differs from its directory, and reads no
+      # path in a skill's text.
+      - name: Skills, hooks, links and plugin paths
         run: bun .fleet/scripts/validate-plugin.ts
 
   actions:

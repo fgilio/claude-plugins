@@ -4,13 +4,16 @@
 // SKILL.md whose frontmatter does not parse (the skill is skipped without
 // an error), a name that differs from its directory, a multi-line or
 // missing description, a flag that is not a boolean, a hooks.json of the
-// wrong shape, and a relative Markdown link to a missing file.
+// wrong shape, a plugin.json that sets a version, a relative Markdown link
+// to a missing file or out of the plugin, and a ${CLAUDE_PLUGIN_ROOT} or
+// ${CLAUDE_SKILL_DIR} path that the installed plugin does not hold.
 //
 // Usage: bun scripts/validate-plugin.ts [repository]
 // The repository defaults to the working directory, so CI can run the
-// hub's copy against the repository it checks.
+// hub's copy against the repository it checks. The repository root is the
+// plugin root, as in every fleet repository.
 import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
 import { lineAt } from "./markdown-source";
@@ -28,9 +31,60 @@ export interface LinkTarget {
   line: number | undefined;
 }
 
+/** Why a link does not open in the installed plugin. */
+type PathProblem = "outside" | "missing";
+
+export interface BrokenLink extends LinkTarget {
+  problem: PathProblem;
+}
+
+type PathVariable = "CLAUDE_PLUGIN_ROOT" | "CLAUDE_SKILL_DIR";
+
+export interface VariablePath {
+  variable: PathVariable;
+  /** The path after the variable, from its leading "/". */
+  path: string;
+  line: number;
+}
+
 const BOOLEAN_KEYS = ["user-invocable", "disable-model-invocation"];
 
 const STRING_KEYS = ["argument-hint", "model"];
+
+const OUTSIDE_PLUGIN =
+  "which is outside the plugin. An installed plugin holds only the files under its root";
+
+const SKILL_FILE = /^skills\/[^/]+\/SKILL\.md$/;
+
+/** Markdown that Claude Code loads as a skill, agent or command. */
+const COMPONENT_FILE = /^(?:skills\/[^/]+\/SKILL|(?:agents|commands)\/.+)\.md$/;
+
+const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+
+const PATH_VARIABLE = /\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
+
+const OPEN_TAG = "\uE001";
+
+const CLOSE_TAG = "\uE002";
+
+/** A path variable that variablePaths tagged with its index in the source. */
+const TAGGED_VARIABLE =
+  /\uE001(\d+)\uE002\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
+
+const TAG = /\uE001\d+\uE002/g;
+
+/**
+ * A path in text, up to the first space, quote, bracket or punctuation mark
+ * that a file name in a plugin never holds. A placeholder such as <name>
+ * stays part of it.
+ */
+const PATH_IN_TEXT = /^\/(?:<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!])*/;
+
+/**
+ * A part of a path the text leaves open: a placeholder, a glob, or another
+ * variable.
+ */
+const OPEN_PART = /[<*?{[$]/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -130,23 +184,37 @@ function decodeLinkPath(path: string): string {
   }
 }
 
+/** Whether a path stays in a folder, read from the path alone. */
+export function isInside(folder: string, path: string): boolean {
+  const fromFolder = relative(folder, path);
+
+  return !(
+    fromFolder === ".." ||
+    fromFolder.startsWith(`..${sep}`) ||
+    isAbsolute(fromFolder)
+  );
+}
+
 /**
- * Relative link targets in a Markdown file that point at no file. A target
- * starting with "/" resolves from the repository root, as GitHub renders it.
+ * Relative link targets in a Markdown file that point at no file, or out
+ * of the plugin. A target starting with "/" resolves from the repository
+ * root, as GitHub renders it. A target that starts with a variable such as
+ * ${CLAUDE_PLUGIN_ROOT} is not relative, and variablePaths reads it.
  */
-export function missingLinkTargets(
+export function brokenLinkTargets(
   root: string,
   path: string,
   markdown: string,
-): LinkTarget[] {
-  const isMissing = (target: string): boolean => {
+): BrokenLink[] {
+  const problemOf = (target: string): PathProblem | undefined => {
     if (
       target === "" ||
       /^[a-z][a-z0-9+.-]*:/i.test(target) ||
       target.startsWith("#") ||
-      target.startsWith("//")
+      target.startsWith("//") ||
+      target.startsWith("${")
     ) {
-      return false;
+      return undefined;
     }
 
     const file = decodeLinkPath(target.split(/[?#]/)[0] ?? "");
@@ -154,18 +222,243 @@ export function missingLinkTargets(
       ? join(root, file)
       : join(root, dirname(path), file);
 
-    return !existsSync(resolved);
+    if (!isInside(root, resolved)) {
+      return "outside";
+    }
+
+    return existsSync(resolved) ? undefined : "missing";
   };
 
-  return linkTargets(markdown, isMissing).filter(({ target }) =>
-    isMissing(target),
+  return linkTargets(
+    markdown,
+    (target) => problemOf(target) !== undefined,
+  ).flatMap((link) => {
+    const problem = problemOf(link.target);
+
+    return problem === undefined ? [] : [{ ...link, problem }];
+  });
+}
+
+function problemAt(
+  path: string,
+  line: number | undefined,
+  message: string,
+): PluginProblem {
+  return line === undefined ? { path, message } : { path, line, message };
+}
+
+export function linkProblems(
+  root: string,
+  path: string,
+  markdown: string,
+): PluginProblem[] {
+  return brokenLinkTargets(root, path, markdown).map(
+    ({ target, line, problem }) =>
+      problemAt(
+        path,
+        line,
+        problem === "outside"
+          ? `links to ${target}, ${OUTSIDE_PLUGIN}, so move the file in or link to its URL.`
+          : `links to ${target}, which does not exist. Fix the path or remove the link.`,
+      ),
   );
 }
 
-export function frontmatterProblems(path: string, markdown: string): string[] {
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(
+function isPathVariable(value: unknown): value is PathVariable {
+  return value === "CLAUDE_PLUGIN_ROOT" || value === "CLAUDE_SKILL_DIR";
+}
+
+/**
+ * Cuts a path back to the folders before its first open part, since only
+ * they name a file.
+ */
+function knownPart(path: string): string {
+  const open = path.search(OPEN_PART);
+
+  return open === -1 ? path : path.slice(0, path.lastIndexOf("/", open) + 1);
+}
+
+/**
+ * The path that text names right after a variable, or undefined when no
+ * "/" follows it. A period that ends the sentence is not part of it.
+ */
+function pathInText(text: string): string | undefined {
+  return PATH_IN_TEXT.exec(text)?.[0].replace(/(?<=[^./])\.+$/, "");
+}
+
+/** The path a link destination names right after a variable. */
+function pathInDestination(destination: string): string | undefined {
+  return destination.startsWith("/")
+    ? decodeLinkPath(destination.split(/[?#]/)[0] ?? "")
+    : undefined;
+}
+
+const onItsOwnLines = (children: string) => `\n${children}\n`;
+
+/**
+ * The text of a Markdown document as a parser reads it, each block and
+ * code span on lines of its own, and the destinations of its links and
+ * images.
+ */
+function parsedText(markdown: string): { text: string; targets: string[] } {
+  const targets: string[] = [];
+  const titles: string[] = [];
+
+  const text = Bun.markdown.render(markdown, {
+    heading: onItsOwnLines,
+    paragraph: onItsOwnLines,
+    blockquote: onItsOwnLines,
+    code: onItsOwnLines,
+    codespan: onItsOwnLines,
+    html: onItsOwnLines,
+    list: onItsOwnLines,
+    listItem: onItsOwnLines,
+    table: onItsOwnLines,
+    tr: onItsOwnLines,
+    th: onItsOwnLines,
+    td: onItsOwnLines,
+    link: (children, { href, title }) => {
+      targets.push(href);
+      titles.push(title ?? "");
+      return children;
+    },
+    image: (children, { src, title }) => {
+      targets.push(src);
+      titles.push(title ?? "");
+      return children;
+    },
+  });
+
+  return { text: [text, ...titles].join("\n"), targets };
+}
+
+/**
+ * Collects each ${CLAUDE_PLUGIN_ROOT} and ${CLAUDE_SKILL_DIR} path, with
+ * its line. Claude Code substitutes the variables anywhere in the file,
+ * code included, so every one counts.
+ *
+ * The path is read as a Markdown parser reads the text around it, so
+ * emphasis, escapes and code span backticks never join it. Each variable
+ * is tagged with its index before the parse, which maps what the parser
+ * reports back to the source. Text the parser drops (the frontmatter, an
+ * unused link definition) is read as written.
+ */
+export function variablePaths(markdown: string): VariablePath[] {
+  const occurrences = [...markdown.matchAll(PATH_VARIABLE)];
+
+  if (occurrences.length === 0) {
+    return [];
+  }
+
+  const tagged = occurrences.reduceRight(
+    (source, { index }, position) =>
+      `${source.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${source.slice(index)}`,
     markdown,
-  )?.[1];
+  );
+  const { text, targets } = parsedText(tagged.replace(FRONTMATTER, ""));
+  const parsedPaths = new Map<number, string | undefined>();
+  const collect = (
+    parsed: string,
+    pathAfter: (rest: string) => string | undefined,
+  ) => {
+    for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
+      parsedPaths.set(
+        Number(match[1]),
+        pathAfter(
+          parsed.slice(match.index + match[0].length).replaceAll(TAG, ""),
+        ),
+      );
+    }
+  };
+
+  collect(text, pathInText);
+
+  for (const target of targets) {
+    collect(target, pathInDestination);
+  }
+
+  return occurrences.flatMap((occurrence, position) => {
+    const variable = occurrence[1];
+    const path = parsedPaths.has(position)
+      ? parsedPaths.get(position)
+      : pathInText(markdown.slice(occurrence.index + occurrence[0].length));
+
+    return path === undefined || !isPathVariable(variable)
+      ? []
+      : [{ variable, path, line: lineAt(markdown, occurrence.index) }];
+  });
+}
+
+/**
+ * Checks each variable path in a skill, agent or command file against the
+ * plugin. ${CLAUDE_SKILL_DIR} counts in a SKILL.md only, and names a file
+ * in that skill's folder. Where a placeholder or glob leaves the path
+ * open, the folders before it must exist.
+ */
+export function variablePathProblems(
+  root: string,
+  path: string,
+  markdown: string,
+): PluginProblem[] {
+  const skillFolder = SKILL_FILE.test(path)
+    ? join(root, dirname(path))
+    : undefined;
+
+  return variablePaths(markdown).flatMap(({ variable, path: named, line }) => {
+    const folder = variable === "CLAUDE_PLUGIN_ROOT" ? root : skillFolder;
+
+    if (folder === undefined) {
+      return [];
+    }
+
+    const resolved = join(folder, named);
+    const problem = (message: string): PluginProblem[] => [
+      { path, line, message: `names \${${variable}}${named}, ${message}` },
+    ];
+
+    if (!isInside(root, resolved)) {
+      return problem(`${OUTSIDE_PLUGIN}, so move the file in.`);
+    }
+
+    if (!isInside(folder, resolved)) {
+      const fromRoot = relative(root, resolved);
+
+      return problem(
+        `which is outside the skill's folder. Name a file elsewhere in the plugin from its root, as \${CLAUDE_PLUGIN_ROOT}${fromRoot === "" ? "" : `/${fromRoot}`}${named.endsWith("/") ? "/" : ""}.`,
+      );
+    }
+
+    if (!existsSync(join(folder, knownPart(named)))) {
+      return problem("which does not exist. Fix the path or remove it.");
+    }
+
+    return [];
+  });
+}
+
+/**
+ * Fleet plugins leave version out of plugin.json, so Claude Code takes each
+ * commit as a new version and every merge to main reaches users.
+ */
+export function manifestProblems(text: string): string[] {
+  let manifest: unknown;
+
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    // validate-json.ts reports a file that does not parse.
+    return [];
+  }
+
+  return isRecord(manifest) && "version" in manifest
+    ? [
+        `sets version to ${JSON.stringify(manifest["version"])}. Remove it: fleet plugins leave version out, so each merge to main reaches users.`,
+      ]
+    : [];
+}
+
+export function frontmatterProblems(path: string, markdown: string): string[] {
+  const frontmatter = FRONTMATTER.exec(markdown)?.[1];
 
   if (frontmatter === undefined) {
     return [
@@ -326,41 +619,49 @@ export async function validatePlugin(root: string): Promise<{
 }> {
   const markdownPaths = filesGitWouldCommit(root, ["*.md"]);
   const hooksPaths = filesGitWouldCommit(root, ["hooks/hooks.json"]);
+  const manifestPaths = filesGitWouldCommit(root, [
+    ".claude-plugin/plugin.json",
+  ]);
 
   const markdownProblems = await Promise.all(
     markdownPaths.map(async (path) => {
       const markdown = await Bun.file(join(root, path)).text();
-      const isSkill = /^skills\/[^/]+\/SKILL\.md$/.test(path);
 
       return [
-        ...missingLinkTargets(root, path, markdown).map(
-          ({ target, line }): PluginProblem => {
-            const message = `links to ${target}, which does not exist. Fix the path or remove the link.`;
-
-            return line === undefined
-              ? { path, message }
-              : { path, line, message };
-          },
-        ),
-        ...(isSkill ? frontmatterProblems(path, markdown) : []).map(
-          (message) => ({ path, message }),
-        ),
+        ...linkProblems(root, path, markdown),
+        ...(COMPONENT_FILE.test(path)
+          ? variablePathProblems(root, path, markdown)
+          : []),
+        ...(SKILL_FILE.test(path)
+          ? frontmatterProblems(path, markdown)
+          : []
+        ).map((message) => ({ path, message })),
       ];
     }),
   );
 
-  const hookProblems = await Promise.all(
-    hooksPaths.map(async (path) =>
-      hooksProblems(await Bun.file(join(root, path)).text()).map((message) => ({
-        path,
-        message,
-      })),
-    ),
-  );
+  const jsonProblems = async (
+    paths: string[],
+    check: (text: string) => string[],
+  ): Promise<PluginProblem[]> =>
+    (
+      await Promise.all(
+        paths.map(async (path) =>
+          check(await Bun.file(join(root, path)).text()).map((message) => ({
+            path,
+            message,
+          })),
+        ),
+      )
+    ).flat();
 
   return {
-    checked: markdownPaths.length + hooksPaths.length,
-    problems: [...markdownProblems.flat(), ...hookProblems.flat()],
+    checked: markdownPaths.length + hooksPaths.length + manifestPaths.length,
+    problems: [
+      ...markdownProblems.flat(),
+      ...(await jsonProblems(hooksPaths, hooksProblems)),
+      ...(await jsonProblems(manifestPaths, manifestProblems)),
+    ],
   };
 }
 
@@ -385,7 +686,7 @@ export async function main(root = process.cwd()): Promise<number> {
     return 1;
   }
 
-  console.log(`checked ${checked} skill, Markdown and hooks files`);
+  console.log(`checked ${checked} Markdown, hooks and plugin.json files`);
 
   return 0;
 }

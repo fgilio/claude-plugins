@@ -186,13 +186,19 @@ The hook passes these files over too, so a commit that changes only quoted text 
 
 ### Plugin
 
-The plugin job validates what Claude Code loads:
+The plugin job fails when a plugin would not work as installed. It takes the repository root as the plugin root.
 
-- `claude plugin validate .`, from a pinned Claude Code release, checks the plugin or marketplace manifest, skills, agents, commands and hooks.
-- [`scripts/validate-plugin.ts`](../scripts/validate-plugin.ts) adds what that command lets through: a `SKILL.md` whose frontmatter does not parse (Claude Code skips the skill without an error), a `name` that differs from the skill's directory, a missing or multi-line description, `user-invocable` or `disable-model-invocation` set to something other than a boolean, a malformed `hooks/hooks.json`, and a relative Markdown link to a missing file, attached to the line of the link.
+- [`scripts/claude-plugin-validate.ts`](../scripts/claude-plugin-validate.ts) runs `claude plugin validate`, from a pinned Claude Code release, on the plugin or marketplace manifest, skills, agents, commands and hooks. It fails on every error and every warning except one: a `plugin.json` without a `version` (below). `--strict` would fail on that one too, so the script reads the command's `--json` report.
+- [`scripts/validate-plugin.ts`](../scripts/validate-plugin.ts) adds what that command lets through, attached to the line when the problem has one:
+  - a `SKILL.md` whose frontmatter does not parse (Claude Code skips the skill without an error), a `name` that differs from the skill's directory, a missing or multi-line description, and `user-invocable` or `disable-model-invocation` set to something other than a boolean.
+  - a malformed `hooks/hooks.json`, and a `plugin.json` that sets `version`.
+  - a relative Markdown link to a missing file, or to a file outside the plugin root. An installed plugin holds only the files under its root, so such a link breaks even when the file sits next to the plugin on your machine.
+  - a `${CLAUDE_PLUGIN_ROOT}/<path>` in a skill, agent or command that names no file in the plugin, and a `${CLAUDE_SKILL_DIR}/<path>` in a `SKILL.md` that names no file in that skill's folder. Name a file that skills share, or that sits elsewhere in the plugin, through `${CLAUDE_PLUGIN_ROOT}`. Claude Code substitutes both variables anywhere in the Markdown body, code blocks included, and in a skill's `allowed-tools`, so the check reads them there too. When a placeholder or glob leaves the rest of a path open (`<name>`, `*.md`), the folders before it must exist.
 - [`scripts/validate-json.ts`](../scripts/validate-json.ts) parses every `*.json` and `*.jsonc` file (and the `.json` files their tools read as JSONC, such as `tsconfig.json`) and prints the parser's message.
 
 A repository without a plugin turns the job off with `plugin: false`.
+
+Fleet plugins leave `version` out of `plugin.json`. Claude Code then takes each commit as a new version, so every merge to `main` reaches users at their next update. A version would hold them on it until someone bumps it by hand.
 
 `bun test` stays offline in every repository. A check that reads another repository (such as the hub comparing each marketplace entry with its plugin's `plugin.json`) runs as its own CI job, so an outage never reads as a failing test.
 
