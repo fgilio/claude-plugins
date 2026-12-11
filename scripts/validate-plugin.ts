@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit } from "./git-files";
@@ -40,12 +40,6 @@ export interface InstalledPlugin {
   files: Set<string>;
   /** Relative to the root: "" for the root, then each folder above a file. */
   folders: Set<string>;
-}
-
-/** A path a file system opens, and whether it has to be a folder. */
-interface PathStep {
-  path: string;
-  isFolder: boolean;
 }
 
 /** Why the installed plugin lacks a path inside its root. */
@@ -267,33 +261,56 @@ export function installedPlugin(root: string): InstalledPlugin {
 }
 
 /**
- * Why the installed plugin cannot open a path inside its root, if it
- * cannot. A link git carries opens its target, which has to ship too.
+ * Why the installed plugin cannot open a path, if it cannot. The path
+ * opens one part at a time from a folder in the plugin, as a file system
+ * opens it: each part has to ship, a link opens its target, which has to
+ * ship and stay in the plugin too, and a ".." leaves the folder a link
+ * points to.
  */
-function pathProblem(
-  { root, realRoot, files, folders }: InstalledPlugin,
-  { path, isFolder }: PathStep,
+function openingProblem(
+  { realRoot, files, folders }: InstalledPlugin,
+  from: string,
+  path: string,
 ): PathProblem | undefined {
-  // existsSync follows links, and fails on a broken one or a path through a file.
-  if (!existsSync(path) || (isFolder && !statSync(path).isDirectory())) {
-    return "missing";
+  const parts = path.split("/").filter((part) => part !== "" && part !== ".");
+  const isShipped = (real: string) => {
+    const fromRoot = relative(realRoot, real);
+
+    return files.has(fromRoot) || folders.has(fromRoot);
+  };
+  let current = realpathSync(from);
+
+  for (const [index, part] of parts.entries()) {
+    // current is a real path, so a ".." leaves the folder a link points to.
+    const entry = join(current, part);
+    const isFolder = index < parts.length - 1 || path.endsWith("/");
+
+    if (!isInside(realRoot, entry)) {
+      return "outside";
+    }
+
+    // existsSync follows links, and fails on a broken one.
+    if (!existsSync(entry) || (isFolder && !statSync(entry).isDirectory())) {
+      return "missing";
+    }
+
+    // The entry itself, then its target when it is a link.
+    if (!isShipped(entry)) {
+      return "uncommitted";
+    }
+
+    current = realpathSync(entry);
+
+    if (!isInside(realRoot, current)) {
+      return "outside";
+    }
+
+    if (!isShipped(current)) {
+      return "uncommitted";
+    }
   }
 
-  const target = realpathSync(path);
-
-  if (!isInside(realRoot, target)) {
-    return "outside";
-  }
-
-  if (lstatSync(path).isSymbolicLink() && !files.has(relative(root, path))) {
-    return "uncommitted";
-  }
-
-  const fromRoot = relative(realRoot, target);
-
-  return folders.has(fromRoot) || files.has(fromRoot)
-    ? undefined
-    : "uncommitted";
+  return undefined;
 }
 
 /** Whether Claude Code substitutes this variable in this Markdown file. */
@@ -337,9 +354,17 @@ export function brokenLinkTargets(
       ? join(root, file)
       : join(root, dirname(path), file);
 
-    return isInside(root, resolved)
-      ? pathProblem(plugin, { path: resolved, isFolder: file.endsWith("/") })
-      : "outside";
+    if (!isInside(root, resolved)) {
+      return "outside";
+    }
+
+    const fromRoot = relative(root, resolved);
+
+    return openingProblem(
+      plugin,
+      root,
+      file.endsWith("/") ? `${fromRoot}/` : fromRoot,
+    );
   };
 
   return linkTargets(
@@ -519,7 +544,7 @@ function pathInCode(
   after: string,
   wordEnd: string,
 ): NamedPath | undefined {
-  const lineQuote = openQuoteAt(lineBefore);
+  const lineQuote = openQuoteAt(lineBefore.replaceAll("\\\n", ""));
   const previous = lineBefore.slice(-1);
   const joined = after.replaceAll("\\\n", "");
 
@@ -612,6 +637,20 @@ function parsedText(markdown: string): {
 }
 
 /**
+ * Where the line holding an index starts, with lines that an escaped line
+ * break continues joined to it.
+ */
+function logicalLineStart(text: string, index: number): number {
+  let start = text.lastIndexOf("\n", index - 1);
+
+  while (start > 0 && text.charAt(start - 1) === "\\") {
+    start = text.lastIndexOf("\n", start - 1);
+  }
+
+  return start + 1;
+}
+
+/**
  * Collects each ${CLAUDE_PLUGIN_ROOT} and ${CLAUDE_SKILL_DIR} path, with
  * its line. Claude Code substitutes the variables anywhere in the file,
  * code included, so every one counts.
@@ -642,7 +681,7 @@ export function variablePaths(markdown: string): VariablePath[] {
   >();
   const collect = (parsed: string, kind: PathKind) => {
     for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
-      const lineStart = parsed.lastIndexOf("\n", match.index) + 1;
+      const lineStart = logicalLineStart(parsed, match.index);
 
       parsedPaths.set(Number(match[1]), {
         kind,
@@ -703,17 +742,13 @@ function frontmatterStrings(frontmatter: string | undefined): string[] {
 }
 
 /**
- * The paths a file system opens on its way to a path, one per part of it.
- * A command opens the path as written, so each part before the last is a
- * folder that has to exist, the one before a ".." included.
+ * The paths a command walks through on its way to a path, read from the
+ * path alone, one per part of it.
  */
-function pathSteps(folder: string, path: string): PathStep[] {
+function pathSteps(folder: string, path: string): string[] {
   const parts = path.split("/").filter((part) => part !== "");
 
-  return parts.map((_, index) => ({
-    path: join(folder, ...parts.slice(0, index + 1)),
-    isFolder: index < parts.length - 1 || path.endsWith("/"),
-  }));
+  return parts.map((_, index) => join(folder, ...parts.slice(0, index + 1)));
 }
 
 /**
@@ -742,30 +777,32 @@ export function variablePathProblems(
       const folder =
         variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
       // A link resolves its destination before it opens, as a URL does.
-      const stepsTo = (to: string): PathStep[] =>
-        kind === "link"
-          ? [{ path: join(folder, to), isFolder: to.endsWith("/") }]
-          : pathSteps(folder, to);
-      const steps = stepsTo(named);
+      const resolved = join(folder, named);
+      const steps = kind === "link" ? [resolved] : pathSteps(folder, named);
       const problem = (message: string): PluginProblem[] => [
         { path, line, message: `names \${${variable}}${named}, ${message}` },
       ];
 
-      if (!steps.every((step) => isInside(root, step.path))) {
+      if (!steps.every((step) => isInside(root, step))) {
         return problem(VARIABLE_MESSAGES.outside);
       }
 
-      if (!steps.every((step) => isInside(folder, step.path))) {
-        const fromRoot = relative(root, join(folder, named));
+      if (!steps.every((step) => isInside(folder, step))) {
+        const fromRoot = relative(root, resolved);
 
         return problem(
           `which is outside the skill's folder. Name a file elsewhere in the plugin from its root, as \${CLAUDE_PLUGIN_ROOT}${fromRoot === "" ? "" : `/${fromRoot}`}${named.endsWith("/") ? "/" : ""}.`,
         );
       }
 
-      const absent = stepsTo(knownPath)
-        .map((step) => pathProblem(plugin, step))
-        .find((reason) => reason !== undefined);
+      const fromFolder = relative(folder, resolved);
+      const absent = openingProblem(
+        plugin,
+        folder,
+        kind === "link"
+          ? `${fromFolder}${named.endsWith("/") ? "/" : ""}`
+          : knownPath,
+      );
 
       return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
     },

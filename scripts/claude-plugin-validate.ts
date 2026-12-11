@@ -9,7 +9,7 @@
 // <claude> is the path to the Claude Code binary. The repository defaults
 // to the working directory.
 import { realpathSync } from "node:fs";
-import { relative } from "node:path";
+import { relative, resolve } from "node:path";
 
 import { annotation, isInside, type PluginProblem } from "./validate-plugin";
 
@@ -123,8 +123,11 @@ export function main(claude: string | undefined, root = process.cwd()): number {
     return 1;
   }
 
+  // The command runs in the repository, so a binary path the caller gave
+  // resolves from the caller's directory first. A bare name stays a PATH lookup.
+  const binary = claude.includes("/") ? resolve(claude) : claude;
   const validated = Bun.spawnSync(
-    [claude, "plugin", "validate", "--json", "."],
+    [binary, "plugin", "validate", "--json", "."],
     { cwd: root },
   );
   const output = validated.stdout.toString();

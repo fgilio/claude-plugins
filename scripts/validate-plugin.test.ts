@@ -559,6 +559,8 @@ describe("variablePaths", () => {
       'tool "--config=${CLAUDE_PLUGIN_ROOT}/my config.json"',
       "cat ${CLAUDE_PLUGIN_ROOT}/docs/report,final.md ${CLAUDE_PLUGIN_ROOT}/docs/\\",
       "next.md",
+      'cat "\\',
+      '${CLAUDE_PLUGIN_ROOT}/notes/my file.md"',
       "```",
       "```",
       "${CLAUDE_PLUGIN_ROOT}/scripts/check.ts:12, then",
@@ -577,7 +579,8 @@ describe("variablePaths", () => {
       { path: "/my config.json", line: 7 },
       { path: "/docs/report,final.md", line: 8 },
       { path: "/docs/next.md", line: 8 },
-      { path: "/scripts/check.ts", line: 12 },
+      { path: "/notes/my file.md", line: 11 },
+      { path: "/scripts/check.ts", line: 14 },
     ]);
   });
 
@@ -811,6 +814,59 @@ describe("variablePathProblems", () => {
           line: 8,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md, which does not exist. Fix the path or remove it.",
+        },
+      ]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
+
+  test("opens a path through symbolic links as a file system does", async () => {
+    const repository = await gitRepo({
+      ...PLUGIN,
+      "plugin/.gitignore": "/docs\n",
+    });
+    const root = join(repository, "plugin");
+
+    await symlink("skills/demo/scripts", join(root, "tools"));
+    await symlink("references", join(root, "docs"));
+
+    try {
+      expect(
+        variablePathProblems(
+          installedPlugin(root),
+          "commands/release.md",
+          [
+            "Run ${CLAUDE_PLUGIN_ROOT}/tools/run.sh, not ${CLAUDE_PLUGIN_ROOT}/tools/../references/guide.md.",
+            "Read ${CLAUDE_PLUGIN_ROOT}/docs/guide.md.",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        {
+          path: "commands/release.md",
+          line: 1,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/tools/../references/guide.md, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path: "commands/release.md",
+          line: 2,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/docs/guide.md, which git leaves out of the plugin. Commit the file, fix the path or remove it.",
+        },
+      ]);
+      expect(
+        linkProblems(
+          installedPlugin(root),
+          "README.md",
+          "[guide](docs/guide.md)",
+        ),
+      ).toEqual([
+        {
+          path: "README.md",
+          line: 1,
+          message:
+            "links to docs/guide.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
         },
       ]);
     } finally {

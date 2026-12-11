@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import {
   isMissingVersion,
@@ -185,6 +185,20 @@ describe("main", () => {
       expect(output.logged()).toEqual([
         "claude plugin validate reports no error and no warning beyond a plugin.json without a version",
       ]);
+    } finally {
+      output.restore();
+      await fake.remove();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("runs a relative binary path from the caller's directory, not the repository", async () => {
+    const root = await gitRepo({});
+    const fake = await fakeClaude(JSON.stringify(pluginReport(root)), 0);
+    const output = captureOutput();
+
+    try {
+      expect(main(relative(process.cwd(), fake.claude), root)).toBe(0);
     } finally {
       output.restore();
       await fake.remove();
