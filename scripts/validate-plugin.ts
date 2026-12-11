@@ -619,6 +619,9 @@ interface ShellContext {
 const PATH_LIST =
   /(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]*PATH)=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
 
+/** What ends a list entry: a ":", or one an expansion such as ${PATH:+:$PATH} adds. */
+const LIST_SEPARATOR = /:|\$\{\w+:?[-+]:/;
+
 /** The lists whose entries are folders, where a file never counts. */
 const FOLDER_LISTS = new Set([
   "PATH",
@@ -878,8 +881,12 @@ function shellContextAt(text: string): ShellContext {
   };
 }
 
-/** Words a command can run another command after, such as env or exec. */
-const COMMAND_PREFIX = /^(?:\w+=\S*|exec|env|command|nohup|sudo|time)$/;
+/**
+ * Words another command can follow, such as env, exec or if. Options may
+ * come between them and the command.
+ */
+const COMMAND_PREFIX =
+  /^(?:[A-Za-z_]\w*=.*|(?:.*\/)?(?:exec|env|command|nohup|sudo|time)|if|then|elif|else|do|while|until|!|\{)$/;
 
 /** What stands in for the operand a shell's -c script would be. */
 const SCRIPT_MARK = "\uE004";
@@ -909,18 +916,23 @@ function nestedScript(
     .trim()
     .split(/\s+/)
     .map(withQuotesRemoved);
-  const start = words.findIndex((word) => !COMMAND_PREFIX.test(word));
-  const [shell = "", ...args] = start === -1 ? [] : words.slice(start);
 
-  if (execFormScript(shell, [...args, SCRIPT_MARK]) !== SCRIPT_MARK) {
+  const [command = "", ...args] = words;
+
+  if (execFormScript(command, [...args, SCRIPT_MARK]) !== SCRIPT_MARK) {
     return undefined;
   }
 
+  // Double quotes also drop each backslash and line break they hold.
   const isDouble = openQuote === '"';
   const unquoted = (text: string) =>
-    isDouble ? text.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") : text;
+    isDouble
+      ? text.replaceAll(/\\([\\"$`\n])/g, (_escape, char: string) =>
+          char === "\n" ? "" : char,
+        )
+      : text;
   const rest =
-    (isDouble ? /^(?:[^"\\]|\\.)*/ : /^[^']*/).exec(after)?.[0] ?? "";
+    (isDouble ? /^(?:[^"\\]|\\[^])*/ : /^[^']*/).exec(after)?.[0] ?? "";
 
   return {
     // A backslash before the variable's "$" comes off with the quoting.
@@ -1112,7 +1124,8 @@ function pathInCode(
     kind === "shell"
       ? PATH_LIST.exec(textBefore.replaceAll("\\\n", ""))?.[1]
       : undefined;
-  const listed = list === undefined ? undefined : after.split(":")[0];
+  const listed =
+    list === undefined ? undefined : after.split(LIST_SEPARATOR)[0];
   const element =
     listed === undefined
       ? after
@@ -1674,16 +1687,36 @@ function commandHookPassages(hook: unknown): Passage[] {
 /** A shell an exec-form hook can hand a script. */
 const SHELL_COMMAND = /(?:^|\/)(?:ba|da|k|z)?sh$/;
 
+function isWordLike(word: unknown, pattern: RegExp): boolean {
+  return typeof word === "string" && pattern.test(word);
+}
+
 /** A long shell option that takes the next argument as its value. */
 const LONG_OPTION_WITH_VALUE = /^--(?:rcfile|init-file)$/;
 
 /**
- * The script an exec-form hook hands a shell with -c, if it does: the
- * first operand, or the one after "--". Any -c past the options is an
- * argument of the script.
+ * The script a command and its args hand a shell with -c, if they do: the
+ * first operand, or the one after "--". The shell may follow prefixes such
+ * as env, and any -c past its options is an argument of the script.
  */
-function execFormScript(command: string, args: unknown[]): string | undefined {
-  if (!SHELL_COMMAND.test(command)) {
+function execFormScript(
+  command: string,
+  commandArgs: readonly unknown[],
+): string | undefined {
+  const words: unknown[] = [command, ...commandArgs];
+  let start = 0;
+
+  while (isWordLike(words[start], COMMAND_PREFIX)) {
+    start++;
+
+    while (isWordLike(words[start], /^-/)) {
+      start++;
+    }
+  }
+
+  const [shell, ...args] = words.slice(start);
+
+  if (!isWordLike(shell, SHELL_COMMAND)) {
     return undefined;
   }
 

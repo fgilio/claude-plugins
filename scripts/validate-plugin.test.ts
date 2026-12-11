@@ -702,6 +702,7 @@ describe("variablePaths", () => {
       "See ${CLAUDE_PLUGIN_ROOT}/notes/READ\\",
       "ME.md",
       "EOF",
+      'export PATH="${CLAUDE_PLUGIN_ROOT}/opt-bin${PATH:+:$PATH}"',
       "```",
       "```console",
       "$ echo 'start'",
@@ -752,10 +753,11 @@ describe("variablePaths", () => {
       { path: "/lib/tool.jar", line: 65 },
       { path: "/notes/README.md/", line: 67 },
       { path: "/notes/README.md", line: 69 },
-      { path: "/notes/found.md", line: 76 },
-      { path: "/notes/prompted.md,old", line: 77 },
-      { path: "/notes/pct.md", line: 78 },
-      { path: "/scripts/run.sh", line: 79 },
+      { path: "/opt-bin/", line: 72 },
+      { path: "/notes/found.md", line: 77 },
+      { path: "/notes/prompted.md,old", line: 78 },
+      { path: "/notes/pct.md", line: 79 },
+      { path: "/scripts/run.sh", line: 80 },
     ]);
   });
 
@@ -1191,6 +1193,8 @@ describe("hookCommandPaths", () => {
               String.raw`sh -c 'cat "\$CLAUDE_PLUGIN_ROOT/scripts/never.sh"'`,
               String.raw`"/bin/sh" -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/quoted-shell.sh'`,
               "sh \\\n  -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/continued.sh'",
+              String.raw`if sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/if.sh"'; then :; fi`,
+              'sh -c "cat $CLAUDE_PLUGIN_ROOT/scripts/READ\\\nME.md"',
             ].map(commandHook),
           },
         ],
@@ -1202,6 +1206,8 @@ describe("hookCommandPaths", () => {
       "/scripts/inner.sh",
       "/scripts/quoted-shell.sh",
       "/scripts/continued.sh",
+      "/scripts/if.sh",
+      "/scripts/README.md",
     ]);
   });
 
@@ -1259,6 +1265,17 @@ describe("hookCommandPaths", () => {
                 type: "command",
                 command: "bash",
                 args: ["-c", "--", "cat $CLAUDE_PLUGIN_ROOT/notes/dashes.md"],
+              },
+              {
+                type: "command",
+                command: "/usr/bin/env",
+                args: [
+                  "-i",
+                  "DEBUG=1",
+                  "sh",
+                  "-c",
+                  'cat "${CLAUDE_PLUGIN_ROOT}/notes/env.md" $CLAUDE_PLUGIN_ROOT/notes/env-bare.md',
+                ],
               },
               {
                 type: "command",
@@ -1336,6 +1353,12 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/dashes.md",
         knownPath: "/notes/dashes.md",
+        kind: "shell",
+      },
+      { path: "/notes/env.md", knownPath: "/notes/env.md", kind: "shell" },
+      {
+        path: "/notes/env-bare.md",
+        knownPath: "/notes/env-bare.md",
         kind: "shell",
       },
       {
