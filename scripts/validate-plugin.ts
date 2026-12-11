@@ -158,6 +158,14 @@ const TAG = /\uE001\d+\uE002/g;
 const PATH_IN_TEXT = /^\/(?:<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!])*/;
 
 /**
+ * What marks a part of a word that a reader before the one at hand
+ * expands: a $NAME the shell around a -c script expands, or a ${NAME} env -S
+ * expands. The path is open there, even where the reader at hand quotes
+ * it, as in bash -c "cat '<path>/$NAME'".
+ */
+const EXPANDED = "\uE005";
+
+/**
  * A part of a path the text leaves open: a placeholder, a glob, or another
  * variable.
  */
@@ -580,8 +588,8 @@ function pathInLiteral(after: string, list?: string): NamedPath | undefined {
     FOLDER_LISTS.has(list ?? "") && !entry.endsWith("/") ? `${entry}/` : entry;
 
   return {
-    path,
-    knownPath: foldersBefore(path, path.search(EXEC_FORM_PLACEHOLDER)),
+    path: path.replaceAll(EXPANDED, ""),
+    knownPath: foldersBefore(path, path.search(EXEC_FORM_OPEN)),
   };
 }
 
@@ -704,6 +712,11 @@ const LITERAL_PATH_LIST = /^([A-Za-z_]*PATH)=(?:[^:]*:)*$/;
  */
 const EXEC_FORM_PLACEHOLDER =
   /\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_DATA|user_config\.[^}]*)\}/;
+
+/** What leaves an exec-form argument open: a placeholder, or a part env -S expands. */
+const EXEC_FORM_OPEN = new RegExp(
+  `${EXPANDED}|${EXEC_FORM_PLACEHOLDER.source}`,
+);
 
 /** The lists whose entries are folders, where a file never counts. */
 const FOLDER_LISTS = new Set([
@@ -1107,20 +1120,36 @@ function withoutRedirections(tokens: readonly string[]): string[] {
 const WORD_PART =
   /\$'((?:[^'\\]|\\[^])*)'?|'([^']*)'?|"((?:[^"\\]|\\[^])*)"?|\\([^])|((?:(?!\$')[^\s'"\\;&|()<>`])+)/gy;
 
-/** The value of the shell word the text starts with, its quoting taken off. */
-function wordValue(text: string): string {
+/**
+ * The value of the shell word the text starts with, its quoting taken off.
+ * With marksExpansions, each part the shell expands starts with EXPANDED,
+ * for a reader that gets the word from this shell.
+ */
+function wordValue(text: string, { marksExpansions = false } = {}): string {
+  const marked = (part: string) =>
+    marksExpansions
+      ? part.replaceAll(EXPANSION_START, (start) =>
+          start.startsWith("\\") ? start : `${EXPANDED}${start}`,
+        )
+      : part;
+
   return [...text.matchAll(WORD_PART)]
     .map(
       ([, ansiC, single, double, escaped, plain]) =>
         (ansiC === undefined ? undefined : ansiCValue(ansiC)) ??
         single ??
-        (double === undefined ? undefined : withDoubleQuotesTakenOff(double)) ??
+        (double === undefined
+          ? undefined
+          : withDoubleQuotesTakenOff(marked(double))) ??
         (escaped === "\n" ? "" : escaped) ??
-        plain ??
+        (plain === undefined ? undefined : marked(plain)) ??
         "",
     )
     .join("");
 }
+
+/** Where the shell expands a part of a word: a $ before a name or a bracket, or a backtick. */
+const EXPANSION_START = /\\[^]|\$(?=[{(\w@*#?$!-])|`/g;
 
 /** Double-quoted text as the shell reads it, each backslash and line break dropped. */
 function withDoubleQuotesTakenOff(text: string): string {
@@ -1174,7 +1203,10 @@ function nestedWord(textBefore: string, after: string): NestedWord | undefined {
       ? ""
       : wordValue(`${textBefore.slice(partStart)}$`).slice(0, -1);
   const valueBefore = `${wordValue(joined)}${partBefore}`;
-  const word = `${valueBefore}${SCRIPT_MARK}${wordValue(partStart === -1 ? after : `${opener}${after}`)}`;
+  const valueAfter = wordValue(partStart === -1 ? after : `${opener}${after}`, {
+    marksExpansions: true,
+  });
+  const word = `${valueBefore}${SCRIPT_MARK}${valueAfter}`;
   const isSplit = commandStart([command, ...args, word]).commandLine === word;
   const [nestedCommand = "", ...nestedArgs] = withSplitStrings([
     command,
@@ -1199,7 +1231,7 @@ function nestedWord(textBefore: string, after: string): NestedWord | undefined {
     list: execFormAssignments(nestedCommand, nestedArgs).has(nested)
       ? LITERAL_PATH_LIST.exec(wordBefore)?.[1]
       : undefined,
-    envExpands: isSplit && splitString(valueBefore).openQuote !== "'",
+    envExpands: isSplit && splitString(valueBefore).expandsAtEnd,
   };
 }
 
@@ -1278,8 +1310,8 @@ interface WordReading {
   kind: "code" | "shell";
   /** Whether a backtick opens a command substitution, which leaves the path open. */
   backtickOpens: boolean;
-  /** Whether the word sits in a brace expansion, whose "," and "}" end it. */
-  inBraces: boolean;
+  /** How many brace expansions the word sits in. */
+  braceDepth: number;
   /** Whether "*", "?" and "[" are part of the file name, as in an assignment. */
   globsLiteral: boolean;
 }
@@ -1291,24 +1323,115 @@ interface WordReading {
 const OPEN_PART_IN_ASSIGNMENT = /[{$]/;
 
 /**
- * Whether the shell word the text ends in sits in a brace expansion, as in
- * {a.md,"<path>, where an unquoted "," or "}" ends the path.
+ * The tokens of the line before the shell word the text ends in, and the
+ * part of that word the text holds, outside the quote it ends in.
  */
-function isInBraceExpansion(
+function wordAtEnd(
   textBefore: string,
   { openQuote, quoteStart }: ShellContext,
-): boolean {
-  const head = openQuote === "" ? textBefore : textBefore.slice(0, quoteStart);
-  const word = AT_WORD_START.test(head)
-    ? ""
-    : (commandTokens(head).at(-1) ?? "");
-  // Quotes, escapes and ${ } hold no brace of the expansion.
-  const braces = word.replaceAll(
+): { tokensBefore: string[]; wordSoFar: string } {
+  const head = (
+    openQuote === "" ? textBefore : textBefore.slice(0, quoteStart)
+  ).replaceAll("\\\n", "");
+  const tokens =
+    head.slice(head.lastIndexOf("\n") + 1).match(SHELL_TOKEN) ?? [];
+
+  return AT_WORD_START.test(head)
+    ? { tokensBefore: tokens, wordSoFar: "" }
+    : { tokensBefore: tokens.slice(0, -1), wordSoFar: tokens.at(-1) ?? "" };
+}
+
+/**
+ * How many brace expansions a word sits in, given its part so far, as in
+ * {a.md,"<path>, or zero or less outside one. The path reads on past each
+ * closing brace.
+ */
+function braceDepth(wordSoFar: string): number {
+  // Quotes, escapes and ${ } hold no brace of an expansion.
+  const braces = wordSoFar.replaceAll(
     /'[^']*'|"(?:[^"\\]|\\[^])*"|\\[^]|\$\{[^}]*\}?/g,
     "",
   );
 
-  return braces.split("{").length > braces.split("}").length;
+  return braces.split("{").length - braces.split("}").length;
+}
+
+/** A part of a shell word a brace expansion reads whole: a quote, an escape or a ${ }. */
+const BRACE_PART =
+  /\$'(?:[^'\\]|\\[^])*'?|'[^']*'?|"(?:[^"\\]|\\[^])*"?|\\[^]|\$\{(?:[^{}]|\{[^{}]*\})*\}?|[^]/gy;
+
+/**
+ * Where the text, which starts inside a brace expansion, has the first of
+ * the stops that belongs to that expansion, from the index on, or -1 when
+ * the word ends first.
+ */
+function braceStop(text: string, stops: string, from: number): number {
+  let nesting = 0;
+
+  for (const { 0: part, index } of text.slice(from).matchAll(BRACE_PART)) {
+    if (/^[\s;&|()<>`]$/.test(part)) {
+      return -1;
+    }
+
+    if (nesting === 0 && stops.includes(part)) {
+      return from + index;
+    }
+
+    nesting += part === "{" ? 1 : part === "}" ? -1 : 0;
+  }
+
+  return -1;
+}
+
+/**
+ * The text a path in brace expansions reads, the other alternatives of
+ * each taken out, as /README.md for /README,<other>}.md.
+ */
+function withinBraceAlternative(text: string, depth: number): string {
+  let alternative = text;
+
+  for (let level = 0; level < depth; level++) {
+    const end = braceStop(alternative, ",}", 0);
+    const close =
+      alternative.charAt(end) === ","
+        ? braceStop(alternative, "}", end + 1)
+        : end;
+
+    if (close === -1) {
+      return alternative;
+    }
+
+    alternative = `${alternative.slice(0, end)}${alternative.slice(close + 1)}`;
+  }
+
+  return alternative;
+}
+
+/** The [[ ]] operators whose right operand is a pattern, which still globs. */
+const PATTERN_OPERATOR = /^(?:==?|!=|=~)$/;
+
+/**
+ * Whether a word is a [[ ]] operand, given the tokens before it, as in
+ * [[ -f <path> ]]. The shell expands no glob there, unless the operand is
+ * a pattern to match.
+ */
+function isTestOperand(tokensBefore: readonly string[]): boolean {
+  const opens = tokensBefore.lastIndexOf("[[");
+
+  if (opens === -1 || opens < tokensBefore.lastIndexOf("]]")) {
+    return false;
+  }
+
+  const commandAt =
+    tokensBefore
+      .slice(0, opens)
+      .findLastIndex((token) => COMMAND_END.test(token)) + 1;
+
+  // [[ is a keyword only where a command starts, as in if [[ or ! [[.
+  return (
+    commandStart(tokensBefore.slice(commandAt, opens)).start ===
+      opens - commandAt && !PATTERN_OPERATOR.test(tokensBefore.at(-1) ?? "")
+  );
 }
 
 /**
@@ -1333,12 +1456,12 @@ const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
  * variable leaves it open.
  */
 function shellWord(
-  text: string,
-  { kind, backtickOpens, inBraces, globsLiteral }: WordReading,
+  written: string,
+  { kind, backtickOpens, braceDepth: depth, globsLiteral }: WordReading,
 ): NamedPath {
-  const wordEnd = `${WORD_END[kind]}${inBraces ? ",}" : ""}`;
+  const text = withinBraceAlternative(written, depth);
   const parts = new RegExp(
-    String.raw`\$'((?:[^'\\\n]|\\.)*)'|'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|((?:(?!\$')[^${wordEnd}])+)`,
+    String.raw`\$'((?:[^'\\\n]|\\.)*)'|'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|((?:(?!\$')[^${WORD_END[kind]}])+)`,
     "y",
   );
   let path = "";
@@ -1373,7 +1496,7 @@ function shellWord(
     } else if (plain !== undefined) {
       openAt = plain.search(globsLiteral ? OPEN_PART_IN_ASSIGNMENT : OPEN_PART);
     } else if (single !== undefined) {
-      openAt = single.search(/</);
+      openAt = single.search(/[<\uE005]/);
     } else if (double !== undefined) {
       // An escape counts as one character, as it does in the literal.
       openAt = double.replace(ESCAPE_IN_DOUBLE_QUOTES, "_").search(/[<$`]/);
@@ -1400,7 +1523,10 @@ function shellWord(
     open = path.length - 1;
   }
 
-  return { path, knownPath: foldersBefore(path, open) };
+  return {
+    path: path.replaceAll(EXPANDED, ""),
+    knownPath: foldersBefore(path, open),
+  };
 }
 
 /**
@@ -1446,6 +1572,7 @@ function pathInCode(
       ? previous
       : context.quote;
   const assigned = assignedName(textBefore);
+  const { tokensBefore, wordSoFar } = wordAtEnd(textBefore, context);
   // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
   const list =
@@ -1481,9 +1608,11 @@ function pathInCode(
     // In a shell block, a backtick opens a command substitution unless it
     // closes the one the path sits in.
     backtickOpens: kind === "shell" && context.closers.at(-1) !== "`",
-    inBraces: isInBraceExpansion(textBefore, context),
-    // A shell expands no glob in an assignment.
-    globsLiteral: kind === "shell" && assigned !== undefined,
+    braceDepth: braceDepth(wordSoFar),
+    // A shell expands no glob in an assignment or a [[ ]] operand.
+    globsLiteral:
+      kind === "shell" &&
+      (assigned !== undefined || isTestOperand(tokensBefore)),
   };
 
   // In "...", an escaped quote opens a quote of a nested command, as in
@@ -1509,8 +1638,13 @@ function pathInCode(
     return word.path.startsWith("/") ? word : undefined;
   }
 
+  // A $'...' string decodes its escapes.
+  const opener =
+    quote === "'" && textBefore.startsWith("$'", context.quoteStart)
+      ? "$'"
+      : quote;
   const quoted =
-    quote === "" ? undefined : shellWord(`${quote}${joined}`, reading);
+    quote === "" ? undefined : shellWord(`${opener}${joined}`, reading);
   // A quote that does not close on its line ends the word.
   const word =
     quoted === undefined || quoted.path === ""
@@ -2183,14 +2317,20 @@ function withSplitStrings(words: readonly unknown[]): unknown[] {
 
 /**
  * The words env -S splits a command line into, as GNU and BSD env split
- * it, and the quote it leaves open: quotes group a word, a backslash
- * escapes, \_ is a space inside double quotes and breaks the word outside
- * them, \c ends the line, and a word that starts with # starts a comment.
+ * it: quotes group a word, a backslash escapes, \_ is a space inside double
+ * quotes and breaks the word outside them, \c ends the line, and a word
+ * that starts with # starts a comment. env expands each ${NAME} outside
+ * single quotes, so it starts with EXPANDED, unless Claude Code writes it
+ * first. expandsAtEnd tells whether a ${NAME} would expand at the end.
  */
-function splitString(text: string): { words: string[]; openQuote: string } {
+function splitString(text: string): {
+  words: string[];
+  expandsAtEnd: boolean;
+} {
   const words: string[] = [];
   let word: string | undefined;
   let quote = "";
+  let isEscapeOpen = false;
 
   for (let index = 0; index < text.length; index++) {
     const char = text.charAt(index);
@@ -2213,7 +2353,14 @@ function splitString(text: string): { words: string[]; openQuote: string } {
       const escaped = next === "_" ? " " : SPLIT_STRING_ESCAPES.get(next);
 
       word = `${word ?? ""}${escaped ?? `\\${next}`}`;
+      isEscapeOpen = next === "";
       index++;
+    } else if (
+      char === "$" &&
+      next === "{" &&
+      text.slice(index).search(EXEC_FORM_PLACEHOLDER) !== 0
+    ) {
+      word = `${word ?? ""}${EXPANDED}$`;
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
       word = char === '"' ? word : `${word ?? ""}${char}`;
@@ -2232,7 +2379,7 @@ function splitString(text: string): { words: string[]; openQuote: string } {
 
   return {
     words: [...words, ...(word === undefined ? [] : [word])],
-    openQuote: quote,
+    expandsAtEnd: quote !== "'" && !isEscapeOpen,
   };
 }
 
@@ -2679,6 +2826,9 @@ export function manifestProblems(text: string): string[] {
   return isRecord(manifest) ? fleetPluginProblems(manifest) : [];
 }
 
+/** How a marketplace lists the plugin at its own root. */
+const ROOT_SOURCE = /^\.\/?$/;
+
 /**
  * Fleet checks read one plugin, at the repository root, so a marketplace
  * lists no local plugin elsewhere, and none that a command supplies.
@@ -2691,7 +2841,7 @@ function sourceProblems(source: unknown, listed: string): string[] {
   }
 
   // Any other source object names a repository or package elsewhere.
-  if (typeof source !== "string" || relative(".", source) === "") {
+  if (typeof source !== "string" || ROOT_SOURCE.test(source)) {
     return [];
   }
 
