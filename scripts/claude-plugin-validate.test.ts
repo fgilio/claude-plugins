@@ -53,6 +53,11 @@ function pluginReport(
 
 describe("isMissingVersion", () => {
   const plugin = validated("/acme/.claude-plugin/plugin.json", "plugin", {});
+  const marketplace = validated(
+    "/acme/.claude-plugin/marketplace.json",
+    "marketplace",
+    {},
+  );
 
   test("accepts the missing version of a plugin", () => {
     expect(isMissingVersion(plugin, MISSING_VERSION)).toBe(true);
@@ -64,12 +69,22 @@ describe("isMissingVersion", () => {
     ).toBe(false);
   });
 
-  test("rejects a warning on another file type", () => {
+  test("accepts the missing version of a local plugin a marketplace lists", () => {
     expect(
-      isMissingVersion(
-        validated("/acme/.claude-plugin/marketplace.json", "marketplace", {}),
-        MISSING_VERSION,
-      ),
+      isMissingVersion(marketplace, {
+        ...MISSING_VERSION,
+        path: "plugins[0] plugin.json → version",
+      }),
+    ).toBe(true);
+  });
+
+  test("rejects a warning on another file type or field", () => {
+    expect(isMissingVersion(marketplace, MISSING_VERSION)).toBe(false);
+    expect(
+      isMissingVersion(marketplace, {
+        ...MISSING_VERSION,
+        path: "plugins[0] plugin.json → description",
+      }),
     ).toBe(false);
   });
 });

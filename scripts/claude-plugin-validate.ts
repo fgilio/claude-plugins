@@ -54,16 +54,23 @@ function isValidatedFile(value: unknown): value is ValidatedFile {
   );
 }
 
-/** The warning Claude Code gives a plugin.json without a version. */
+/** The field a marketplace names for a local plugin's version. */
+const LOCAL_PLUGIN_VERSION = /^plugins\[\d+\] plugin\.json → version$/;
+
+/**
+ * The warning Claude Code gives a plugin.json without a version, checked on
+ * its own or through a marketplace that lists it.
+ */
 export function isMissingVersion(
   { type }: ValidatedFile,
   { path, message }: Finding,
 ): boolean {
-  return (
-    type === "plugin" &&
-    path === "version" &&
-    message.startsWith("No version specified.")
-  );
+  const isVersionField =
+    type === "plugin"
+      ? path === "version"
+      : type === "marketplace" && LOCAL_PLUGIN_VERSION.test(path);
+
+  return isVersionField && message.startsWith("No version specified.");
 }
 
 /**

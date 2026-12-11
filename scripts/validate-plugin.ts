@@ -15,7 +15,7 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { filesGitWouldCommit } from "./git-files";
+import { filesGitWouldCommit, pathsGitWouldCommit } from "./git-files";
 import { lineAt } from "./markdown-source";
 
 export interface PluginProblem {
@@ -249,25 +249,27 @@ export function isInside(folder: string, path: string): boolean {
 export function installedPlugin(root: string): InstalledPlugin {
   const files = new Set<string>();
   const folders = new Set([""]);
+  const links = new Set<string>();
 
-  for (const file of filesGitWouldCommit(root, ["."])) {
+  for (const file of pathsGitWouldCommit(root, ["."])) {
+    // lstat keeps a link to nothing, which symbolicLinkProblems reports.
+    const entry = lstatSync(join(root, file), { throwIfNoEntry: false });
+
     // git lists a nested repository as its folder, and never commits it.
-    if (file.endsWith("/")) {
+    if (file.endsWith("/") || entry === undefined) {
       continue;
     }
 
     files.add(file);
 
+    if (entry.isSymbolicLink()) {
+      links.add(file);
+    }
+
     for (let folder = dirname(file); folder !== "."; folder = dirname(folder)) {
       folders.add(folder);
     }
   }
-
-  const links = new Set(
-    [...files].filter((file) =>
-      lstatSync(join(root, file), { throwIfNoEntry: false })?.isSymbolicLink(),
-    ),
-  );
 
   return { root, files, folders, links };
 }
@@ -466,27 +468,40 @@ function pathInDestination(
 
 /**
  * The quote a line of shell leaves open at its end, "#" when it ends in a
- * comment, or "".
+ * comment, or "". A command substitution, $( ), reads in a quote context
+ * of its own, even inside double quotes.
  */
 function openQuoteAt(line: string): string {
-  const tokens = /'[^']*'|"(?:[^"\\]|\\.)*"|\\.|(?<!\S)#.*|[^'"\\]/y;
-  let end = 0;
+  const outer: string[] = [];
+  let quote = "";
 
-  for (
-    let token = tokens.exec(line);
-    token !== null;
-    token = tokens.exec(line)
-  ) {
-    if (token[0].startsWith("#")) {
+  for (let index = 0; index < line.length; index++) {
+    const char = line.charAt(index);
+
+    if (quote === "'") {
+      quote = char === "'" ? "" : quote;
+    } else if (char === "\\") {
+      index++;
+    } else if (char === "$" && line.charAt(index + 1) === "(") {
+      outer.push(quote);
+      quote = "";
+      index++;
+    } else if (quote === '"') {
+      quote = char === '"' ? "" : quote;
+    } else if (char === ")" && outer.length > 0) {
+      quote = outer.pop() ?? "";
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (
+      char === "#" &&
+      outer.length === 0 &&
+      /^\s?$/.test(line.charAt(index - 1))
+    ) {
       return "#";
     }
-
-    end = tokens.lastIndex;
   }
 
-  const rest = line.charAt(end);
-
-  return rest === '"' || rest === "'" ? rest : "";
+  return quote;
 }
 
 /**
@@ -509,25 +524,40 @@ const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
  */
 function shellWord(text: string, wordEnd: string): NamedPath {
   const parts = new RegExp(
-    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>|[^${wordEnd}]+)`,
+    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|([^${wordEnd}]+)`,
     "y",
   );
   let path = "";
   let open = -1;
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
-    const [, single, double, escaped, plain] = part;
+    const [, single, double, escaped, placeholder, plain] = part;
+
+    // A placeholder such as <name> starts a part of the path. Elsewhere "<"
+    // redirects.
+    if (placeholder !== undefined && !path.endsWith("/")) {
+      break;
+    }
+
     const literal =
       single ??
       double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") ??
       escaped ??
+      placeholder ??
       plain ??
       "";
-    // An escape counts as one character, as it does in the literal.
-    const openAt =
-      plain === undefined
-        ? (double?.replace(ESCAPE_IN_DOUBLE_QUOTES, "_") ?? "").search(/[<$]/)
-        : plain.search(OPEN_PART);
+    let openAt = -1;
+
+    if (placeholder !== undefined) {
+      openAt = 0;
+    } else if (plain !== undefined) {
+      openAt = plain.search(OPEN_PART);
+    } else if (single !== undefined) {
+      openAt = single.search(/</);
+    } else if (double !== undefined) {
+      // An escape counts as one character, as it does in the literal.
+      openAt = double.replace(ESCAPE_IN_DOUBLE_QUOTES, "_").search(/[<$]/);
+    }
 
     if (open === -1 && openAt !== -1) {
       open = path.length + openAt;

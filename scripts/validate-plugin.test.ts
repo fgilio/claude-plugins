@@ -357,6 +357,7 @@ describe("linkProblems", () => {
     await symlink("references", join(root, "docs"));
     await symlink("../shared/notes.md", join(root, "shared.md"));
     await symlink("references/guide.md", join(root, "guide.local.md"));
+    await symlink("gone.md", join(root, "dangling.md"));
 
     try {
       const plugin = installedPlugin(root);
@@ -364,6 +365,7 @@ describe("linkProblems", () => {
         "is a symbolic link. Fleet plugins ship plain files, so replace it with the file or folder it points to.";
 
       expect(symbolicLinkProblems(plugin)).toEqual([
+        { path: "dangling.md", message },
         { path: "docs", message },
         { path: "shared.md", message },
       ]);
@@ -553,6 +555,8 @@ describe("variablePaths", () => {
       "```",
       "${CLAUDE_PLUGIN_ROOT}/scripts/check.ts:12, then",
       'cat ""${CLAUDE_PLUGIN_ROOT}/README.md "other"',
+      'echo "$(cat "${CLAUDE_PLUGIN_ROOT}/notes.md")"',
+      'cat "${CLAUDE_PLUGIN_ROOT}/missing.md"<README.md>/dev/null',
       "```",
     ].join("\n");
 
@@ -571,6 +575,8 @@ describe("variablePaths", () => {
       { path: "/notes/my file.md", line: 11 },
       { path: "/scripts/check.ts", line: 14 },
       { path: "/README.md", line: 15 },
+      { path: "/notes.md", line: 16 },
+      { path: "/missing.md", line: 17 },
     ]);
   });
 
