@@ -7,6 +7,7 @@ import {
   annotation,
   brokenLinkTargets,
   frontmatterProblems,
+  hookPathProblems,
   hooksProblems,
   symbolicLinkProblems,
   installedPlugin,
@@ -432,6 +433,10 @@ describe("variablePaths", () => {
       "[unused]: ${CLAUDE_PLUGIN_ROOT}/references/unused.md",
       "[query]: https://example.com/?q=${CLAUDE_PLUGIN_ROOT}/example",
       "[angle]: <${CLAUDE_PLUGIN_ROOT}/references/my%20guide.md> 'Title'",
+      "[next]:",
+      "  https://example.com/?q=${CLAUDE_PLUGIN_ROOT}/example",
+      "[down]:",
+      "  ${CLAUDE_PLUGIN_ROOT}/references/down.md",
     ].join("\n");
 
     expect(
@@ -512,6 +517,12 @@ describe("variablePaths", () => {
         variable: "CLAUDE_PLUGIN_ROOT",
         path: "/references/my guide.md",
         line: 21,
+        kind: "link",
+      },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/references/down.md",
+        line: 25,
         kind: "link",
       },
     ]);
@@ -634,6 +645,7 @@ describe("variablePaths", () => {
       "x=$(cat a # Read ${CLAUDE_PLUGIN_ROOT}/notes/in.md.",
       ")",
       'cat ${REPORT:-${CLAUDE_PLUGIN_ROOT}/"report-{draft}.md"}',
+      "true;# See ${CLAUDE_PLUGIN_ROOT}/notes/semi.md.",
       "```",
     ].join("\n");
 
@@ -650,6 +662,7 @@ describe("variablePaths", () => {
       { path: "/docs/User Guide.md", line: 17 },
       { path: "/notes/in.md", line: 18 },
       { path: "/report-{draft}.md", line: 20 },
+      { path: "/notes/semi.md", line: 21 },
     ]);
   });
 
@@ -709,6 +722,7 @@ describe("variablePaths", () => {
       "allowed-tools:",
       '  - "Bash(\\"${CLAUDE_SKILL_DIR}/scripts/run.sh\\" *)"',
       "  - Bash(cat ${CLAUDE_SKILL_DIR}/notes\\ draft.md)",
+      "# Old: ${CLAUDE_PLUGIN_ROOT}/removed.sh",
       "hooks:",
       "  - Bash(${CLAUDE_PLUGIN_ROOT}/scripts/check.sh:*)",
       "  - PreToolUse:",
@@ -726,8 +740,8 @@ describe("variablePaths", () => {
     ).toEqual([
       { path: "/scripts/run.sh", line: 3 },
       { path: "/notes draft.md", line: 4 },
-      { path: "/scripts/check.sh", line: 6 },
-      { path: "/scripts/build index.sh", line: 10 },
+      { path: "/scripts/check.sh", line: 7 },
+      { path: "/scripts/build index.sh", line: 11 },
       { path: "/a.md", line: 3 },
     ]);
   });
@@ -777,6 +791,63 @@ describe("installedPlugin", () => {
 
     try {
       expect([...installedPlugin(root).files]).toEqual(["notes"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+function commandHook(command: string): { type: string; command: string } {
+  return { type: "command", command };
+}
+
+describe("hookPathProblems", () => {
+  test("names each script a command hook names that the plugin does not hold", async () => {
+    const root = await gitRepo({
+      ".gitignore": "*.local.sh\n",
+      "scripts/check.sh": "",
+      "scripts/check me.sh": "",
+      "scripts/ignored.local.sh": "",
+    });
+    const json = JSON.stringify(
+      {
+        description: "Runs ${CLAUDE_PLUGIN_ROOT}/nothing.md",
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                commandHook('"${CLAUDE_PLUGIN_ROOT}/scripts/check.sh" --fast'),
+                commandHook("bun ${CLAUDE_PLUGIN_ROOT}/scripts/gone.ts"),
+                commandHook("${CLAUDE_PLUGIN_ROOT}/scripts/ignored.local.sh"),
+                commandHook("${CLAUDE_SKILL_DIR}/x.sh"),
+                commandHook("${CLAUDE_PLUGIN_ROOT}/scripts/check\\ me.sh"),
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+
+    try {
+      expect(
+        hookPathProblems(installedPlugin(root), "hooks/hooks.json", json),
+      ).toEqual([
+        {
+          path: "hooks/hooks.json",
+          line: 14,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/scripts/gone.ts, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path: "hooks/hooks.json",
+          line: 18,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/scripts/ignored.local.sh, which git leaves out of the plugin. Commit the file, fix the path or remove it.",
+        },
+      ]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1299,7 +1370,8 @@ describe("validatePlugin", () => {
       "skills/demo/SKILL.md": skill("name: demo\ndescription: Does it."),
       "skills/other/SKILL.md": skill("name: demo\ndescription: Does it."),
       "skills/other/reference.md": skill("name: whatever"),
-      "hooks/hooks.json": "{}",
+      "hooks/hooks.json":
+        '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/gone.sh"}]}]}}',
       "node_modules/dep/README.md": "[gone](gone.md)\n",
     });
 
@@ -1345,7 +1417,9 @@ describe("validatePlugin", () => {
           },
           {
             path: "hooks/hooks.json",
-            message: 'sets neither "hooks" nor "modules".',
+            line: 1,
+            message:
+              "names ${CLAUDE_PLUGIN_ROOT}/gone.sh, which does not exist. Fix the path or remove it.",
           },
           {
             path: ".claude-plugin/plugin.json",

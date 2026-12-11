@@ -645,7 +645,7 @@ function shellContextAt(text: string): ShellContext {
     } else if (
       char === "#" &&
       opened?.closer !== "}" &&
-      /^\s?$/.test(text.charAt(index - 1))
+      /^[\s;&|()]?$/.test(text.charAt(index - 1))
     ) {
       const lineEnd = text.indexOf("\n", index);
 
@@ -945,30 +945,115 @@ function logicalLineStart(text: string, index: number): number {
  * report back to the source. Text they drop (an unused link definition,
  * frontmatter that does not parse) is read as written.
  */
-/** A link reference definition, up to where its destination starts. */
-const REFERENCE_DEFINITION = /^ {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*(<?)/;
+/**
+ * A link reference definition up to its destination, which can start on
+ * the next line.
+ */
+const REFERENCE_DEFINITION =
+  /(?:^|\n) {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*(?:\n[ \t]*)?$/;
 
 /**
  * The path a variable the parser drops names, such as one in a link
- * definition no link uses, read from the raw line.
+ * definition no link uses, read from the raw lines up to it.
  */
 function unparsedPath(
-  lineBefore: string,
+  linesBefore: string,
   after: string,
 ): { named: NamedPath | undefined; kind: PathKind } {
-  const definition = REFERENCE_DEFINITION.exec(lineBefore);
+  const destinationStart = linesBefore.search(/\S*$/);
 
-  if (definition === null) {
-    return { named: pathInText(lineBefore, after), kind: "text" };
+  if (!REFERENCE_DEFINITION.test(linesBefore.slice(0, destinationStart))) {
+    return {
+      named: pathInText(
+        linesBefore.slice(linesBefore.lastIndexOf("\n") + 1),
+        after,
+      ),
+      kind: "text",
+    };
   }
 
-  const [opening, angle] = definition;
-  const destination = after.split(angle === "<" ? ">" : /\s/)[0] ?? "";
+  const opened = linesBefore.slice(destinationStart);
+  const isAngled = opened.startsWith("<");
+  const destination = after.split(isAngled ? ">" : /\s/)[0] ?? "";
 
   return {
-    named: pathInDestination(lineBefore.slice(opening.length), destination),
+    named: pathInDestination(isAngled ? opened.slice(1) : opened, destination),
     kind: "link",
   };
+}
+
+/** A path each variable occurrence names, by its index, and how it read. */
+type ReadPaths = Map<number, { named: NamedPath | undefined; kind: PathKind }>;
+
+/** Marks each variable with its index, so a parsed passage maps back to it. */
+function withTags(source: string, occurrences: RegExpExecArray[]): string {
+  return occurrences.reduceRight(
+    (text, { index }, position) =>
+      `${text.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${text.slice(index)}`,
+    source,
+  );
+}
+
+/**
+ * Reads the path after each tagged variable in the passages. A position in
+ * executed reads as shell when its passage is code.
+ */
+function passagePaths(
+  passages: Passage[],
+  executed = new Set<number>(),
+): ReadPaths {
+  const paths: ReadPaths = new Map();
+
+  for (const { text, kind: passageKind } of passages) {
+    for (const match of text.matchAll(TAGGED_VARIABLE)) {
+      const position = Number(match[1]);
+      const kind =
+        passageKind === "code" && executed.has(position)
+          ? "shell"
+          : passageKind;
+      // A shell reads a quote across lines, so it reads from the block start.
+      const start = kind === "shell" ? 0 : logicalLineStart(text, match.index);
+
+      paths.set(position, {
+        kind,
+        named: PATH_READERS[kind](
+          text.slice(start, match.index).replaceAll(TAG, ""),
+          text.slice(match.index + match[0].length).replaceAll(TAG, ""),
+        ),
+      });
+    }
+  }
+
+  return paths;
+}
+
+/** Each occurrence that names a path, with the line it sits on. */
+function namedVariablePaths(
+  source: string,
+  occurrences: RegExpExecArray[],
+  read: (
+    occurrence: RegExpExecArray,
+    position: number,
+  ) => { named: NamedPath | undefined; kind: PathKind } | undefined,
+): VariablePath[] {
+  return occurrences.flatMap((occurrence, position) => {
+    const variable = occurrence[1];
+    const { named, kind } = read(occurrence, position) ?? {
+      named: undefined,
+      kind: "text",
+    };
+
+    return named === undefined || !isPathVariable(variable)
+      ? []
+      : [
+          {
+            variable,
+            ...named,
+            line: lineAt(source, occurrence.index),
+            kind,
+          },
+        ];
+  });
 }
 
 export function variablePaths(markdown: string): VariablePath[] {
@@ -978,11 +1063,7 @@ export function variablePaths(markdown: string): VariablePath[] {
     return [];
   }
 
-  const tagged = occurrences.reduceRight(
-    (source, { index }, position) =>
-      `${source.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${source.slice(index)}`,
-    markdown,
-  );
+  const tagged = withTags(markdown, occurrences);
   const body = tagged.replace(FRONTMATTER, "");
   const { text, chunks } = parsedText(body);
   const executed = new Set(
@@ -991,69 +1072,81 @@ export function variablePaths(markdown: string): VariablePath[] {
         [...span.matchAll(TAGGED_VARIABLE)].map((match) => Number(match[1])),
     ),
   );
-  const parsedPaths = new Map<
-    number,
-    { named: NamedPath | undefined; kind: PathKind }
-  >();
-  const collect = (parsed: string, passageKind: PathKind) => {
-    for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
-      const position = Number(match[1]);
-      const kind =
-        passageKind === "code" && executed.has(position)
-          ? "shell"
-          : passageKind;
-      // A shell reads a quote across lines, so it reads from the block start.
-      const start =
-        kind === "shell" ? 0 : logicalLineStart(parsed, match.index);
-
-      parsedPaths.set(position, {
-        kind,
-        named: PATH_READERS[kind](
-          parsed.slice(start, match.index).replaceAll(TAG, ""),
-          parsed.slice(match.index + match[0].length).replaceAll(TAG, ""),
-        ),
-      });
-    }
-  };
-
-  collect(text, "text");
-  chunks.forEach((chunk) => collect(chunk.text, chunk.kind));
-  frontmatterPassages(FRONTMATTER.exec(tagged)?.[1]).forEach((passage) =>
-    collect(passage.text, passage.kind),
+  const frontmatter = frontmatterPassages(FRONTMATTER.exec(tagged)?.[1]);
+  const paths = passagePaths(
+    [{ text, kind: "text" }, ...chunks, ...(frontmatter ?? [])],
+    executed,
   );
+  const frontmatterEnd = FRONTMATTER.exec(markdown)?.[0].length ?? 0;
 
-  return occurrences.flatMap((occurrence, position) => {
-    const variable = occurrence[1];
-    const { named, kind } =
-      parsedPaths.get(position) ??
+  return namedVariablePaths(markdown, occurrences, (occurrence, position) => {
+    // YAML drops a comment, so a variable in one names nothing.
+    if (frontmatter !== undefined && occurrence.index < frontmatterEnd) {
+      return paths.get(position);
+    }
+
+    return (
+      paths.get(position) ??
       unparsedPath(
         markdown.slice(
-          markdown.lastIndexOf("\n", occurrence.index) + 1,
+          markdown.lastIndexOf(
+            "\n",
+            markdown.lastIndexOf("\n", occurrence.index) - 1,
+          ) + 1,
           occurrence.index,
         ),
         markdown.slice(occurrence.index + occurrence[0].length),
-      );
-
-    return named === undefined || !isPathVariable(variable)
-      ? []
-      : [
-          {
-            variable,
-            ...named,
-            line: lineAt(markdown, occurrence.index),
-            kind,
-          },
-        ];
+      )
+    );
   });
 }
 
 /**
- * The strings of YAML frontmatter, each with how to read it, or none when
- * it does not parse (frontmatterProblems reports that). An allowed-tools
+ * The paths the command hooks in a hooks.json name through a variable,
+ * read as a shell reads each command.
+ */
+export function hookCommandPaths(json: string): VariablePath[] {
+  const occurrences = [...json.matchAll(PATH_VARIABLE)];
+  let hooksFile: unknown;
+
+  try {
+    hooksFile = JSON.parse(withTags(json, occurrences));
+  } catch {
+    // hooksProblems reports a file that does not parse.
+    return [];
+  }
+
+  const hooks = isRecord(hooksFile) ? hooksFile["hooks"] : undefined;
+  const matchers: unknown[] = isRecord(hooks)
+    ? Object.values(hooks).flat()
+    : [];
+  const commands = matchers
+    .flatMap((matcher): unknown[] =>
+      isRecord(matcher) && Array.isArray(matcher["hooks"])
+        ? matcher["hooks"]
+        : [],
+    )
+    .flatMap((hook): Passage[] =>
+      isRecord(hook) && typeof hook["command"] === "string"
+        ? [{ text: hook["command"], kind: "shell" }]
+        : [],
+    );
+  const paths = passagePaths(commands);
+
+  return namedVariablePaths(json, occurrences, (_occurrence, position) =>
+    paths.get(position),
+  );
+}
+
+/**
+ * The strings of YAML frontmatter, each with how to read it, or undefined
+ * when it does not parse (frontmatterProblems reports that). An allowed-tools
  * rule holds a command, so it reads as code, and a shell runs a hook's
  * command.
  */
-function frontmatterPassages(frontmatter: string | undefined): Passage[] {
+function frontmatterPassages(
+  frontmatter: string | undefined,
+): Passage[] | undefined {
   if (frontmatter === undefined) {
     return [];
   }
@@ -1063,7 +1156,7 @@ function frontmatterPassages(frontmatter: string | undefined): Passage[] {
   try {
     fields = Bun.YAML.parse(frontmatter);
   } catch {
-    return [];
+    return undefined;
   }
 
   return isRecord(fields)
@@ -1105,18 +1198,41 @@ export function variablePathProblems(
   path: string,
   markdown: string,
 ): PluginProblem[] {
-  if (!COMPONENT_FILE.test(path)) {
-    return [];
-  }
+  return COMPONENT_FILE.test(path)
+    ? namedPathProblems(
+        plugin,
+        path,
+        variablePaths(markdown).filter(({ variable }) =>
+          substitutes(path, variable),
+        ),
+      )
+    : [];
+}
 
+/** The same check for each command hook in a hooks.json. */
+export function hookPathProblems(
+  plugin: InstalledPlugin,
+  path: string,
+  json: string,
+): PluginProblem[] {
+  return namedPathProblems(
+    plugin,
+    path,
+    hookCommandPaths(json).filter(
+      ({ variable }) => variable === "CLAUDE_PLUGIN_ROOT",
+    ),
+  );
+}
+
+function namedPathProblems(
+  plugin: InstalledPlugin,
+  path: string,
+  namedPaths: VariablePath[],
+): PluginProblem[] {
   const { root } = plugin;
 
-  return variablePaths(markdown).flatMap(
+  return namedPaths.flatMap(
     ({ variable, path: named, knownPath, line, kind }) => {
-      if (!substitutes(path, variable)) {
-        return [];
-      }
-
       const folder =
         variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
       // A link resolves its destination before it opens, as a URL does.
@@ -1449,6 +1565,17 @@ export async function validatePlugin(root: string): Promise<{
       ...symbolicLinkProblems(plugin),
       ...markdownProblems.flat(),
       ...(await jsonProblems(hooksPaths, hooksProblems)),
+      ...(
+        await Promise.all(
+          hooksPaths.map(async (path) =>
+            hookPathProblems(
+              plugin,
+              path,
+              await Bun.file(join(root, path)).text(),
+            ),
+          ),
+        )
+      ).flat(),
       ...(await jsonProblems(manifestPaths, manifestProblems)),
       ...(await jsonProblems(marketplacePaths, marketplaceProblems)),
     ],
