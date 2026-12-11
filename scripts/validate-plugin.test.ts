@@ -422,27 +422,44 @@ describe("variablePaths", () => {
   test("reads a PATH-style assignment in inline code as a list of folders", () => {
     expect(
       variablePaths(
-        'Run `PATH="${CLAUDE_PLUGIN_ROOT}/scripts:/usr/bin" my-tool` or `if export PATH="${CLAUDE_PLUGIN_ROOT}/if-bin:/usr/bin"; then :; fi`.',
+        'Run `PATH="${CLAUDE_PLUGIN_ROOT}/scripts:/usr/bin" my-tool` or `if export PATH="${CLAUDE_PLUGIN_ROOT}/if-bin:/usr/bin"; then :; fi`, not `export NOTE="Set PATH=${CLAUDE_PLUGIN_ROOT}/README.md"`.',
       ).map(({ path, kind }) => ({ path, kind })),
     ).toEqual([
       { path: "/scripts/", kind: "code" },
       { path: "/if-bin/", kind: "code" },
+      { path: "/README.md", kind: "code" },
     ]);
   });
 
   test("tries only the frontmatter escapes inside a variable's spelling", () => {
     const escapes = String.raw`\x41`.repeat(20_000);
-    const started = performance.now();
+    const hint = "argument-hint: ${CLAUDE_PLUGIN_ROOT}/x.md";
+    const parse = spyOn(Bun.YAML, "parse");
+    const reading = (...fields: string[]) => {
+      parse.mockClear();
 
-    expect(variablePaths(`---\ndescription: "${escapes}"\n---\nBody`)).toEqual(
-      [],
-    );
-    expect(
-      variablePaths(
-        `---\ndescription: "${escapes}"\nargument-hint: \${CLAUDE_PLUGIN_ROOT}/x.md\n---\nBody`,
-      ).map(({ path }) => path),
-    ).toEqual(["/x.md"]);
-    expect(performance.now() - started).toBeLessThan(1000);
+      const paths = variablePaths(
+        ["---", ...fields, "---", "Body"].join("\n"),
+      ).map(({ path }) => path);
+
+      return { paths, parses: parse.mock.calls.length };
+    };
+    const escaped = `description: "${escapes}"`;
+    const plain = 'description: "A"';
+
+    try {
+      expect(reading(escaped)).toEqual({ ...reading(plain), paths: [] });
+      expect(reading(escaped, hint)).toEqual({
+        ...reading(plain, hint),
+        paths: ["/x.md"],
+      });
+      expect(reading(hint, escaped)).toEqual({
+        ...reading(hint, plain),
+        paths: ["/x.md"],
+      });
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   test("reads each path as a Markdown parser reads the text around it", () => {
@@ -1432,6 +1449,31 @@ describe("hookCommandPaths", () => {
     ]);
   });
 
+  test("opens a path at a Bash extended glob", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              "cat ${CLAUDE_PLUGIN_ROOT}/scripts/@(lint|test).sh",
+              "cat ${CLAUDE_PLUGIN_ROOT}/notes/!(draft).md",
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(
+      hookCommandPaths(json).map(({ path, knownPath }) => ({
+        path,
+        knownPath,
+      })),
+    ).toEqual([
+      { path: "/scripts/@", knownPath: "/scripts/" },
+      { path: "/notes/!", knownPath: "/notes/" },
+    ]);
+  });
+
   test("reads PATH entries after a quoted or bundled prefix, and a path past nested defaults", () => {
     const json = JSON.stringify({
       hooks: {
@@ -1557,6 +1599,23 @@ describe("hookCommandPaths", () => {
                 command: "env",
                 args: [
                   "-iSsh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/bundled-split.md'",
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: ["-S", "cat ${CLAUDE_PLUGIN_ROOT}/notes/report[1].md"],
+              },
+              {
+                type: "command",
+                command: "pwsh",
+                args: [
+                  "-File",
+                  "${CLAUDE_PLUGIN_ROOT}/scripts/check.ps1",
+                  "-CommandName",
+                  "lint",
+                  "-Config",
+                  "${CLAUDE_PLUGIN_ROOT}/notes/config.json",
                 ],
               },
               {
@@ -1690,7 +1749,7 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/split-eq.md",
         knownPath: "/notes/split-eq.md",
-        kind: "shell",
+        kind: "literal",
       },
       {
         path: "/notes/split-sh.md",
@@ -1714,6 +1773,21 @@ describe("hookCommandPaths", () => {
         path: "/notes/bundled-split.md",
         knownPath: "/notes/bundled-split.md",
         kind: "shell",
+      },
+      {
+        path: "/notes/report[1].md",
+        knownPath: "/notes/report[1].md",
+        kind: "literal",
+      },
+      {
+        path: "/scripts/check.ps1",
+        knownPath: "/scripts/check.ps1",
+        kind: "literal",
+      },
+      {
+        path: "/notes/config.json",
+        knownPath: "/notes/config.json",
+        kind: "literal",
       },
       {
         path: "/scripts/run.ps1",

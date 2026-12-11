@@ -668,7 +668,11 @@ function assignedList(textBefore: string): string | undefined {
   const line = written.replace(QUOTED_ASSIGNMENT, "$2$1");
   const assignment = PATH_LIST.exec(line);
 
-  if (!assignment) {
+  // Inside a quote, as in NOTE="Set PATH=...", PATH= is text.
+  if (
+    !assignment ||
+    shellContextAt(line.slice(0, assignment.index)).openQuote !== ""
+  ) {
     return undefined;
   }
 
@@ -1248,6 +1252,9 @@ const WORD_END: Record<"code" | "shell", string> = {
   code: String.raw`\s"'\x60()\]<>|,;:#!&\\`,
 };
 
+/** The operator of a Bash extended glob, before its "(". */
+const EXTENDED_GLOB = /[@+!]$/;
+
 /** A backslash escape that double quotes keep in a shell word. */
 const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
 
@@ -1269,9 +1276,12 @@ function shellWord(
   let path = "";
   let open = -1;
   let end = 0;
+  let lastPlain = "";
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
     const [, ansiC, singleQuoted, double, escaped, placeholder, plain] = part;
+
+    lastPlain = plain ?? "";
     // A $'...' string reads as a single-quoted one once its escapes decode.
     const single = ansiC === undefined ? singleQuoted : ansiCValue(ansiC);
 
@@ -1311,6 +1321,15 @@ function shellWord(
 
   if (backtickOpens && open === -1 && text.charAt(end) === "`") {
     open = path.length;
+  }
+
+  // An extended glob, as in @(lint|test).sh, opens at its operator.
+  if (
+    open === -1 &&
+    EXTENDED_GLOB.test(lastPlain) &&
+    text.charAt(end) === "("
+  ) {
+    open = path.length - 1;
   }
 
   return { path, knownPath: foldersBefore(path, open) };
@@ -1876,10 +1895,17 @@ function escapesInVariables(yaml: string): RegExpExecArray[] {
     end: index + variable.length,
   }));
 
+  // Escapes and variables both run in source order, so one walk pairs them.
+  let variable = 0;
+
   return escapes.filter((_escape, position) => {
     const at = writtenAt[position] ?? -1;
 
-    return variables.some(({ start, end }) => at >= start && at < end);
+    while ((variables[variable]?.end ?? Infinity) <= at) {
+      variable++;
+    }
+
+    return at >= (variables[variable]?.start ?? Infinity);
   });
 }
 
@@ -1966,6 +1992,9 @@ const POWERSHELL_COMMAND = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/i;
 /** A PowerShell option that takes the rest of the line as a script. */
 const POWERSHELL_SCRIPT_OPTION = /^[-/](?:c|cwa|e|ec|com\w*|enc\w*)$/i;
 
+/** The PowerShell option that runs a script file, whose own args follow it. */
+const POWERSHELL_FILE_OPTION = /^[-/]f(?:i(?:le?)?)?$/i;
+
 /**
  * The exec-form arguments PowerShell reads as a script, with quoting of
  * its own: each one after -Command, -EncodedCommand or their short forms.
@@ -1976,14 +2005,17 @@ function powerShellScriptArgs(
 ): Set<unknown> {
   const words: unknown[] = [command, ...commandArgs];
   const { start } = commandStart(words);
-  const scriptOption = words.findIndex(
-    (word, index) =>
-      index > start && isWordLike(word, POWERSHELL_SCRIPT_OPTION),
+  const startArgs = words.slice(start + 1);
+  const fileOption = startArgs.findIndex((word) =>
+    isWordLike(word, POWERSHELL_FILE_OPTION),
   );
+  const scriptOption = startArgs
+    .slice(0, fileOption === -1 ? undefined : fileOption)
+    .findIndex((word) => isWordLike(word, POWERSHELL_SCRIPT_OPTION));
 
   return new Set(
     isWordLike(words[start], POWERSHELL_COMMAND) && scriptOption !== -1
-      ? words.slice(scriptOption + 1)
+      ? startArgs.slice(scriptOption + 1)
       : [],
   );
 }
@@ -2000,6 +2032,18 @@ function commandHookPassages(hook: unknown): Passage[] {
     return isPowerShellHook(hook) ? [] : [{ text: command, kind: "hook" }];
   }
 
+  return execFormPassages(command, args);
+}
+
+/**
+ * The strings of an exec-form command and its args, each with how to read
+ * it. A command line env -S splits reads as a command of its own.
+ */
+function execFormPassages(
+  command: string,
+  args: readonly unknown[],
+): Passage[] {
+  const commandLine = splitCommandLine(command, args);
   const script = execFormScript(command, args);
   const assignments = execFormAssignments(command, args);
   const powerShellScript = powerShellScriptArgs(command, args);
@@ -2009,16 +2053,37 @@ function commandHookPassages(hook: unknown): Passage[] {
     ...args
       .filter((arg) => typeof arg === "string")
       .filter((arg) => !powerShellScript.has(arg)),
-  ].map((text, index): Passage => {
-    if (index > 0 && text === script) {
-      return { text: withoutSplitFlag(text), kind: "shell" };
+  ].flatMap((text, index): Passage[] => {
+    if (index === 0) {
+      return [{ text, kind: "literal" }];
     }
 
-    return {
-      text,
-      kind: index > 0 && assignments.has(text) ? "assignment" : "literal",
-    };
+    if (text === commandLine) {
+      return splitStringPassages(text);
+    }
+
+    if (text === script) {
+      return [{ text, kind: "shell" }];
+    }
+
+    return [{ text, kind: assignments.has(text) ? "assignment" : "literal" }];
   });
+}
+
+/** A word of a command line env -S splits, with its quotes. */
+const SPLIT_STRING_WORD = /(?:'[^']*'?|"(?:[^"\\]|\\[^])*"?|\\[^]|[^\s'"\\])+/g;
+
+/**
+ * A command line env -S splits, read as the exec-form command its words
+ * make. env expands no glob, so a path keeps its glob characters unless
+ * the words hand a shell a script.
+ */
+function splitStringPassages(text: string): Passage[] {
+  const [command = "", ...args] = [
+    ...withoutSplitFlag(text).matchAll(SPLIT_STRING_WORD),
+  ].map(([word]) => withQuotesRemoved(word));
+
+  return execFormPassages(command, args);
 }
 
 /**
@@ -2268,25 +2333,37 @@ function frontmatterPassages(
   return isRecord(fields)
     ? Object.entries(fields).flatMap(([field, value]) =>
         yamlStrings(value, field, fields).flatMap(({ text, key, holder }) => {
-          const kind = frontmatterKind(field, key, holder, text);
-
-          if (kind === undefined) {
-            return [];
+          if (field === "hooks" && isSplitString(key, holder, text)) {
+            return splitStringPassages(text);
           }
 
-          // An exec-form script may be a command line env -S splits.
-          return [
-            {
-              text: kind === "shell" ? withoutSplitFlag(text) : text,
-              kind,
-            },
-          ];
+          const kind = frontmatterKind(field, key, holder, text);
+
+          return kind === undefined ? [] : [{ text, kind }];
         }),
       )
     : yamlStrings(fields, "", undefined).map(({ text }) => ({
         text,
         kind: "text",
       }));
+}
+
+/** Whether a hook's arg is the command line env -S splits. */
+function isSplitString(key: string, holder: unknown, text: string): boolean {
+  const command = isRecord(holder) ? holder["command"] : undefined;
+  const args = isRecord(holder) ? holder["args"] : undefined;
+
+  return (
+    key === "args" &&
+    typeof command === "string" &&
+    Array.isArray(args) &&
+    splitCommandLine(command, args) === text
+  );
+}
+
+/** The command line env -S splits from an exec-form command's args, if any. */
+function splitCommandLine(command: string, args: readonly unknown[]): unknown {
+  return commandStart([command, ...args]).commandLine;
 }
 
 function frontmatterKind(
