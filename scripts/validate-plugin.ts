@@ -114,7 +114,12 @@ const COMPONENT_FILE = /^(?:skills\/[^/]+\/SKILL|(?:agents|commands)\/.+)\.md$/;
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
-const PATH_VARIABLE = /\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
+/**
+ * A variable Claude Code substitutes, or a bare $CLAUDE_PLUGIN_ROOT, which
+ * the shell of a hook command expands from its environment.
+ */
+const PATH_VARIABLE =
+  /\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}|\$(CLAUDE_PLUGIN_ROOT)(?!\w)/g;
 
 /**
  * A variable that starts a path: alone, before its first "/", or before a
@@ -129,7 +134,7 @@ const CLOSE_TAG = "\uE002";
 
 /** A path variable that variablePaths tagged with its index in the source. */
 const TAGGED_VARIABLE =
-  /\uE001(\d+)\uE002\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
+  /\uE001(\d+)\uE002(\$(?:\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}|CLAUDE_PLUGIN_ROOT(?!\w)))/g;
 
 const TAG = /\uE001\d+\uE002/g;
 
@@ -445,7 +450,11 @@ export function brokenLinkTargets(
       /^[a-z][a-z0-9+.-]*:/i.test(destination) ||
       destination.startsWith("#") ||
       destination.startsWith("//") ||
-      (isPathVariable(variable) && substitutes(path, variable))
+      (isPathVariable(variable) &&
+        // Claude Code substitutes the variable as written, never one an
+        // entity reference spells.
+        target.includes(`\${${variable}}`) &&
+        substitutes(path, variable))
     ) {
       return undefined;
     }
@@ -554,7 +563,8 @@ function pathInDestination(
   lineBefore: string,
   after: string,
 ): NamedPath | undefined {
-  if (lineBefore !== "") {
+  // A backslash can escape the "$", which leaves the variable at the start.
+  if (decodedDestination(`${lineBefore}$`) !== "$") {
     return undefined;
   }
 
@@ -1138,6 +1148,30 @@ function withTags(source: string, occurrences: RegExpExecArray[]): string {
 }
 
 /**
+ * Whether a variable, as the text spells it, reaches what reads the path.
+ * Claude Code substitutes ${NAME} anywhere. A shell expands a bare
+ * $CLAUDE_PLUGIN_ROOT only in a command, outside single quotes.
+ */
+function reachesCommand(
+  variable: string,
+  kind: PathKind,
+  textBefore: string,
+  tabsExpanded: boolean,
+): boolean {
+  if (variable.startsWith("${")) {
+    return true;
+  }
+
+  if (kind !== "shell" || isEscaped(`${textBefore}$`, textBefore.length)) {
+    return false;
+  }
+
+  const context = shellContextAt(textBefore, tabsExpanded);
+
+  return !context.isProse && context.openQuote !== "'";
+}
+
+/**
  * Reads the path after each tagged variable in the passages. A position in
  * executed reads as shell when its passage is code.
  */
@@ -1156,16 +1190,19 @@ function passagePaths(
           : passageKind;
       // A shell reads a quote across lines, so it reads from the block start.
       const start = kind === "shell" ? 0 : logicalLineStart(text, match.index);
+      const before = text.slice(start, match.index).replaceAll(TAG, "");
 
       paths.set(position, [
         ...(paths.get(position) ?? []),
         {
           kind,
-          named: PATH_READERS[kind](
-            text.slice(start, match.index).replaceAll(TAG, ""),
-            text.slice(match.index + match[0].length).replaceAll(TAG, ""),
-            tabsExpanded,
-          ),
+          named: reachesCommand(match[2] ?? "", kind, before, tabsExpanded)
+            ? PATH_READERS[kind](
+                before,
+                text.slice(match.index + match[0].length).replaceAll(TAG, ""),
+                tabsExpanded,
+              )
+            : undefined,
         },
       ]);
     }
@@ -1181,7 +1218,7 @@ function namedVariablePaths(
   read: (occurrence: RegExpExecArray, position: number) => Reading[],
 ): VariablePath[] {
   return occurrences.flatMap((occurrence, position) => {
-    const variable = occurrence[1];
+    const variable = occurrence[1] ?? occurrence[2];
 
     if (!isPathVariable(variable)) {
       return [];
@@ -1191,8 +1228,10 @@ function namedVariablePaths(
     const distinct = new Map<string, VariablePath>();
 
     for (const { named, kind } of read(occurrence, position)) {
-      if (named !== undefined && !distinct.has(named.path)) {
-        distinct.set(named.path, { variable, ...named, line, kind });
+      const key = `${kind}\n${named?.path}\n${named?.knownPath}`;
+
+      if (named !== undefined && !distinct.has(key)) {
+        distinct.set(key, { variable, ...named, line, kind });
       }
     }
 
@@ -1214,7 +1253,12 @@ function namedVariablePaths(
  */
 export function variablePaths(markdown: string): VariablePath[] {
   const source = withFrontmatterEscapesSpelledOut(markdown);
-  const occurrences = [...source.matchAll(PATH_VARIABLE)];
+  const frontmatterEnd = FRONTMATTER.exec(source)?.[0].length ?? 0;
+  // A bare variable reaches only a hook command, which the frontmatter holds.
+  const occurrences = [...source.matchAll(PATH_VARIABLE)].filter(
+    (occurrence) =>
+      occurrence[1] !== undefined || occurrence.index < frontmatterEnd,
+  );
 
   if (occurrences.length === 0) {
     return [];
@@ -1234,28 +1278,32 @@ export function variablePaths(markdown: string): VariablePath[] {
     [{ text, kind: "text" }, ...chunks, ...(frontmatter ?? [])],
     executed,
   );
-  const frontmatterEnd = FRONTMATTER.exec(source)?.[0].length ?? 0;
 
   return namedVariablePaths(source, occurrences, (occurrence, position) => {
-    // YAML drops a comment, so a variable in one names nothing.
-    if (frontmatter !== undefined && occurrence.index < frontmatterEnd) {
-      return paths.get(position) ?? [];
+    const readings = paths.get(position);
+
+    // YAML drops a comment, so a variable in one names nothing, and a bare
+    // variable outside a hook command never expands.
+    if (
+      readings !== undefined ||
+      occurrence[1] === undefined ||
+      (frontmatter !== undefined && occurrence.index < frontmatterEnd)
+    ) {
+      return readings ?? [];
     }
 
-    return (
-      paths.get(position) ?? [
-        unparsedPath(
-          source.slice(
-            source.lastIndexOf(
-              "\n",
-              source.lastIndexOf("\n", occurrence.index) - 1,
-            ) + 1,
-            occurrence.index,
-          ),
-          source.slice(occurrence.index + occurrence[0].length),
+    return [
+      unparsedPath(
+        source.slice(
+          source.lastIndexOf(
+            "\n",
+            source.lastIndexOf("\n", occurrence.index) - 1,
+          ) + 1,
+          occurrence.index,
         ),
-      ]
-    );
+        source.slice(occurrence.index + occurrence[0].length),
+      ),
+    ];
   });
 }
 
@@ -1452,9 +1500,8 @@ function namedPathProblems(
   namedPaths: VariablePath[],
 ): PluginProblem[] {
   const { root } = plugin;
-
-  return namedPaths.flatMap(
-    ({ variable, path: named, knownPath, line, kind }) => {
+  const problems = namedPaths.flatMap(
+    ({ variable, path: named, knownPath, line, kind }): PluginProblem[] => {
       const folder =
         variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
       // A link resolves its destination before it opens, as a URL does.
@@ -1489,6 +1536,16 @@ function namedPathProblems(
       return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
     },
   );
+
+  // Two readings of one variable can find the same problem.
+  return [
+    ...new Map(
+      problems.map((problem) => [
+        `${problem.line}\n${problem.message}`,
+        problem,
+      ]),
+    ).values(),
+  ];
 }
 
 /**

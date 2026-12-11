@@ -266,7 +266,7 @@ describe("brokenLinkTargets", () => {
       "skills/demo/SKILL.md": "",
     });
     const markdown =
-      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md) [top](${CLAUDE_PLUGIN_ROOT}#top)";
+      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md) [top](${CLAUDE_PLUGIN_ROOT}#top) [escaped](\\${CLAUDE_PLUGIN_ROOT}/gone.md) [entity](&#36;{CLAUDE_PLUGIN_ROOT}/gone.md)";
 
     try {
       const plugin = installedPlugin(root);
@@ -278,13 +278,17 @@ describe("brokenLinkTargets", () => {
         "${CLAUDE_SKILL_DIR}/gone.md",
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
         "${CLAUDE_PLUGIN_ROOT}#top",
+        "\\${CLAUDE_PLUGIN_ROOT}/gone.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
       ]);
       expect(targetsIn("agents/reviewer.md")).toEqual([
         "${CLAUDE_SKILL_DIR}/gone.md",
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
       ]);
       expect(targetsIn("skills/demo/SKILL.md")).toEqual([
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
       ]);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -795,7 +799,28 @@ describe("variablePaths", () => {
       "---",
     ].join("\n");
 
+    const globbed = [
+      "---",
+      "description: &glob 'cat \"${CLAUDE_PLUGIN_ROOT}/scripts/*.ts\"'",
+      "hooks:",
+      "  PreToolUse:",
+      "    - hooks:",
+      "        - type: command",
+      "          command: *glob",
+      "---",
+    ].join("\n");
+
     expect(variablePaths(repeated).map(({ path }) => path)).toEqual(["/a.md"]);
+    expect(
+      variablePaths(globbed).map(({ path, knownPath, kind }) => ({
+        path,
+        knownPath,
+        kind,
+      })),
+    ).toEqual([
+      { path: "/scripts/*.ts", knownPath: "/scripts/", kind: "text" },
+      { path: "/scripts/*.ts", knownPath: "/scripts/*.ts", kind: "shell" },
+    ]);
     expect(
       variablePaths(aliased).map(({ path, line, kind }) => ({
         path,
@@ -808,6 +833,31 @@ describe("variablePaths", () => {
       { path: "/docs/a.md", line: 4, kind: "text" },
       { path: "/docs/a.md,old", line: 4, kind: "shell" },
     ]);
+  });
+
+  test("reads a bare $CLAUDE_PLUGIN_ROOT only where a hook command's shell expands it", () => {
+    const markdown = [
+      "---",
+      "description: Runs $CLAUDE_PLUGIN_ROOT/description.md",
+      "hooks:",
+      "  PreToolUse:",
+      "    - hooks:",
+      "        - type: command",
+      `          command: cat "$CLAUDE_PLUGIN_ROOT/scripts/bare.sh" '$CLAUDE_PLUGIN_ROOT/quoted.sh' \\$CLAUDE_PLUGIN_ROOT/escaped.sh $CLAUDE_PLUGIN_ROOTS/other.sh`,
+      "---",
+      "",
+      "Read $CLAUDE_PLUGIN_ROOT/body.md, then `$CLAUDE_PLUGIN_ROOT/code.md`.",
+      "",
+      "```bash",
+      "cat $CLAUDE_PLUGIN_ROOT/block.md",
+      "```",
+    ].join("\n");
+    const broken = "---\nname: [demo\nx: $CLAUDE_PLUGIN_ROOT/a.md\n---\n";
+
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([{ path: "/scripts/bare.sh", line: 7 }]);
+    expect(variablePaths(broken)).toEqual([]);
   });
 
   test("finds a variable YAML spells with hex escapes, and leaves one YAML keeps as written", () => {
@@ -831,7 +881,7 @@ describe("variablePaths", () => {
 
   test("decodes the escapes and entity references in a link destination", () => {
     const markdown = [
-      "[a](${CLAUDE_PLUGIN_ROOT}/README&#46;md) [b](${CLAUDE_PLUGIN_ROOT}/docs/a\\_b.md)",
+      "[a](${CLAUDE_PLUGIN_ROOT}/README&#46;md) [b](${CLAUDE_PLUGIN_ROOT}/docs/a\\_b.md) [c](\\${CLAUDE_PLUGIN_ROOT}/escaped.md)",
       "",
       "[unused]: ${CLAUDE_PLUGIN_ROOT}/unused&#x2E;md",
     ].join("\n");
@@ -841,6 +891,7 @@ describe("variablePaths", () => {
     ).toEqual([
       { path: "/README.md", line: 1 },
       { path: "/docs/a_b.md", line: 1 },
+      { path: "/escaped.md", line: 1 },
       { path: "/unused.md", line: 3 },
     ]);
   });
@@ -927,6 +978,8 @@ describe("hookPathProblems", () => {
                 commandHook("${CLAUDE_SKILL_DIR}/x.sh"),
                 commandHook("${CLAUDE_PLUGIN_ROOT}/scripts/check\\ me.sh"),
                 commandHook("DOLLAR{CLAUDE_PLUGIN_ROOT}/scripts/escaped.sh"),
+                commandHook('"$CLAUDE_PLUGIN_ROOT/scripts/bare.sh"'),
+                commandHook("echo '$CLAUDE_PLUGIN_ROOT/quoted.sh'"),
               ],
             },
           ],
@@ -957,6 +1010,12 @@ describe("hookPathProblems", () => {
           line: 30,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/scripts/escaped.sh, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path: "hooks/hooks.json",
+          line: 34,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/scripts/bare.sh, which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {
@@ -1069,6 +1128,40 @@ describe("variablePathProblems", () => {
           markdown,
         ),
       ).toEqual([]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
+
+  test("names a problem once when two readings find it", async () => {
+    const repository = await gitRepo(PLUGIN);
+
+    try {
+      const markdown = [
+        "---",
+        'description: &gone "${CLAUDE_PLUGIN_ROOT}/gone.md"',
+        "hooks:",
+        "  PreToolUse:",
+        "    - hooks:",
+        "        - type: command",
+        "          command: *gone",
+        "---",
+      ].join("\n");
+
+      expect(
+        variablePathProblems(
+          installedPlugin(join(repository, "plugin")),
+          "skills/demo/SKILL.md",
+          markdown,
+        ),
+      ).toEqual([
+        {
+          path: "skills/demo/SKILL.md",
+          line: 2,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/gone.md, which does not exist. Fix the path or remove it.",
+        },
+      ]);
     } finally {
       await rm(repository, { recursive: true, force: true });
     }
