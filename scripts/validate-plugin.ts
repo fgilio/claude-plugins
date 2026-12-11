@@ -126,6 +126,9 @@ const PATH_VARIABLE =
 const LEADING_VARIABLE =
   /^\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}(?:[/?#]|$)/;
 
+/** The variable a link destination starts with as written, a Markdown escape allowed. */
+const WRITTEN_LEADING_VARIABLE = /^\\?\$\{(\w+)\}/;
+
 const OPEN_TAG = "\uE001";
 
 const CLOSE_TAG = "\uE002";
@@ -454,7 +457,7 @@ export function brokenLinkTargets(
       (isPathVariable(variable) &&
         // Claude Code substitutes the variable as written, never one an
         // entity reference spells.
-        target.includes(`\${${variable}}`) &&
+        WRITTEN_LEADING_VARIABLE.exec(target)?.[1] === variable &&
         substitutes(path, variable))
     ) {
       return undefined;
@@ -622,8 +625,8 @@ const PATH_LIST =
 /** What ends a list entry: a ":", or one an expansion such as ${PATH:+:$PATH} adds. */
 const LIST_SEPARATOR = /:|\$\{\w+:?[-+]["']?:/;
 
-/** Builtins whose arguments assign, such as export PATH=..., with their options. */
-const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset|-\w+)$/;
+/** Builtins whose arguments assign, such as export PATH=... */
+const ASSIGNING_BUILTIN = /^(?:export|declare|local|readonly|typeset)$/;
 
 /**
  * The list a PATH-style assignment the text ends in names, such as PATH.
@@ -639,9 +642,12 @@ function assignedList(textBefore: string): string | undefined {
     return undefined;
   }
 
-  const isAssignment = commandWords(line.slice(0, assignment.index)).every(
-    (word) => COMMAND_PREFIX.test(word) || ASSIGNING_BUILTIN.test(word),
+  const words = withoutRedirections(
+    commandTokens(line.slice(0, assignment.index)),
   );
+  const isAssignment =
+    ASSIGNING_BUILTIN.test(words[0] ?? "") ||
+    commandStart(words).start === words.length;
 
   return isAssignment ? assignment[1] : undefined;
 }
@@ -913,17 +919,61 @@ function shellContextAt(text: string): ShellContext {
 const COMMAND_PREFIX =
   /^(?:[A-Za-z_]\w*=.*|(?:.*\/)?(?:exec|env|command|nohup|sudo|time)|if|then|elif|else|do|while|until|!|\{)$/;
 
-/** A shell word with its quotes, or a character that ends a command. */
+/**
+ * A redirection operator, a shell word with its quotes, or a character
+ * that ends a command.
+ */
 const SHELL_TOKEN =
-  /(?:[^\s'"\\;&|(`]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|(`\n]/g;
+  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:[^\s'"\\;&|(`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|(`\n]/g;
 const COMMAND_END = /^[;&|(`\n]$/;
+const REDIRECTION = /^\d*[<>&]/;
 
-/** The words of the command the text ends in, with their quotes. */
-function commandWords(text: string): string[] {
-  const tokens = text.replaceAll("\\\n", "").match(SHELL_TOKEN) ?? [];
+/**
+ * The tokens of the command the text's last line ends in, with their
+ * quotes, after line continuations join. Earlier lines may hold heredoc
+ * bodies, which are no shell syntax. A redirection operator stays in,
+ * followed by its target.
+ */
+function commandTokens(text: string): string[] {
+  const joined = text.replaceAll("\\\n", "");
+  const tokens =
+    joined.slice(joined.lastIndexOf("\n") + 1).match(SHELL_TOKEN) ?? [];
 
   return tokens.slice(
     tokens.findLastIndex((token) => COMMAND_END.test(token)) + 1,
+  );
+}
+
+/** The tokens without each redirection and its target, as in > /dev/null. */
+function withoutRedirections(tokens: readonly string[]): string[] {
+  return tokens.filter(
+    (token, index) =>
+      !REDIRECTION.test(token) && !REDIRECTION.test(tokens[index - 1] ?? ""),
+  );
+}
+
+/** A part of a shell word: quoted (a quote left open included), escaped or plain. */
+const WORD_PART =
+  /'([^']*)'?|"((?:[^"\\]|\\[^])*)"?|\\([^])|([^\s'"\\;&|()<>`]+)/gy;
+
+/** The value of the shell word the text starts with, its quoting taken off. */
+function wordValue(text: string): string {
+  return [...text.matchAll(WORD_PART)]
+    .map(
+      ([, single, double, escaped, plain]) =>
+        single ??
+        (double === undefined ? undefined : withDoubleQuotesTakenOff(double)) ??
+        (escaped === "\n" ? "" : escaped) ??
+        plain ??
+        "",
+    )
+    .join("");
+}
+
+/** Double-quoted text as the shell reads it, each backslash and line break dropped. */
+function withDoubleQuotesTakenOff(text: string): string {
+  return text.replaceAll(/\\([\\"$`\n])/g, (_escape, char: string) =>
+    char === "\n" ? "" : char,
   );
 }
 
@@ -931,45 +981,45 @@ function commandWords(text: string): string[] {
 const SCRIPT_MARK = "\uE004";
 
 /**
- * The text around a variable inside a quoted -c script for another shell,
- * as in bash -c '<script>', with the quoting taken off. That script reads
- * as a script of its own.
+ * The text around a variable inside a -c script for another shell, as in
+ * bash -c '<script>', with the quoting taken off. That script reads as a
+ * script of its own. Its shell word may join quoted parts, as in
+ * 'cat "'"$VAR"'/file"'.
  */
 function nestedScript(
   textBefore: string,
   after: string,
 ): { textBefore: string; after: string } | undefined {
   const { openQuote, quoteStart } = shellContextAt(textBefore);
+  const partStart = openQuote === "'" || openQuote === '"' ? quoteStart : -1;
+  const head = (
+    partStart === -1 ? textBefore : textBefore.slice(0, partStart)
+  ).replaceAll("\\\n", "");
+  const tokens = commandTokens(head);
+  // The parts of the word that come before the one the variable sits in.
+  const joined = /^$|[\s;&|(`]$/.test(head) ? "" : (tokens.pop() ?? "");
+  const [command = "", ...args] =
+    withoutRedirections(tokens).map(withQuotesRemoved);
+  const joinedValue = wordValue(joined);
 
-  if (openQuote !== "'" && openQuote !== '"') {
+  if (
+    !execFormScript(command, [
+      ...args,
+      `${joinedValue}${SCRIPT_MARK}`,
+    ])?.endsWith(SCRIPT_MARK)
+  ) {
     return undefined;
   }
 
-  const words = commandWords(textBefore.slice(0, quoteStart)).map(
-    withQuotesRemoved,
-  );
-
-  const [command = "", ...args] = words;
-
-  if (execFormScript(command, [...args, SCRIPT_MARK]) !== SCRIPT_MARK) {
-    return undefined;
-  }
-
-  // Double quotes also drop each backslash and line break they hold.
-  const isDouble = openQuote === '"';
-  const unquoted = (text: string) =>
-    isDouble
-      ? text.replaceAll(/\\([\\"$`\n])/g, (_escape, char: string) =>
-          char === "\n" ? "" : char,
-        )
-      : text;
-  const rest =
-    (isDouble ? /^(?:[^"\\]|\\[^])*/ : /^[^']*/).exec(after)?.[0] ?? "";
+  // A backslash before the variable's "$" comes off with the quoting.
+  const partBefore =
+    partStart === -1
+      ? ""
+      : wordValue(`${textBefore.slice(partStart)}$`).slice(0, -1);
 
   return {
-    // A backslash before the variable's "$" comes off with the quoting.
-    textBefore: unquoted(`${textBefore.slice(quoteStart + 1)}$`).slice(0, -1),
-    after: unquoted(rest),
+    textBefore: `${joinedValue}${partBefore}`,
+    after: wordValue(partStart === -1 ? after : `${openQuote}${after}`),
   };
 }
 
@@ -1653,9 +1703,19 @@ function withFrontmatterEscapesSpelledOut(markdown: string): string {
     return markdown;
   }
 
+  // An escape can hide a variable only where the values decode to one.
+  const decodesVariable = yamlStrings(meaning.value, "", undefined).some(
+    ({ text }) => text.search(PATH_VARIABLE) !== -1,
+  );
+
+  if (!decodesVariable) {
+    return markdown;
+  }
+
   const spelled = [...yaml.matchAll(YAML_HEX_ESCAPE)].reduceRight(
     (text, { index, 0: escape, 1: hex = "" }) => {
-      const written = `${text.slice(0, index)}${String.fromCodePoint(Number.parseInt(hex, 16))}${text.slice(index + escape.length)}`;
+      const char = String.fromCodePoint(Number.parseInt(hex, 16));
+      const written = `${text.slice(0, index)}${char}${text.slice(index + escape.length)}`;
       const writtenMeaning = yamlMeaning(written);
 
       return writtenMeaning !== undefined &&
@@ -1730,6 +1790,7 @@ const PREFIX_OPTION_WITH_VALUE = new Map([
 
 /** The env option whose value env splits into a command line of its own. */
 const ENV_SPLIT_STRING = /^(?:-S|--split-string)$/;
+const ENV_SPLIT_STRING_ATTACHED = /^(?:-S.|--split-string=)/;
 
 /**
  * Where the command after any prefixes such as env -u NAME starts, or the
@@ -1750,6 +1811,12 @@ function commandStart(words: readonly unknown[]): {
     while (isWordLike(option, /^-/)) {
       if (name === "env" && ENV_SPLIT_STRING.test(option)) {
         return { start, commandLine: words[start + 1] };
+      }
+
+      // An attached command line, as in --split-string='...', reads with
+      // its option, which reads as a plain word.
+      if (name === "env" && ENV_SPLIT_STRING_ATTACHED.test(option)) {
+        return { start, commandLine: option };
       }
 
       start += withValue?.test(option) ? 2 : 1;

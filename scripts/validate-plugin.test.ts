@@ -266,7 +266,7 @@ describe("brokenLinkTargets", () => {
       "skills/demo/SKILL.md": "",
     });
     const markdown =
-      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md) [top](${CLAUDE_PLUGIN_ROOT}#top) [escaped](\\${CLAUDE_PLUGIN_ROOT}/gone.md) [entity](&#36;{CLAUDE_PLUGIN_ROOT}/gone.md)";
+      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md) [top](${CLAUDE_PLUGIN_ROOT}#top) [escaped](\\${CLAUDE_PLUGIN_ROOT}/gone.md) [entity](&#36;{CLAUDE_PLUGIN_ROOT}/gone.md) [query](&#36;{CLAUDE_PLUGIN_ROOT}/gone.md?q=${CLAUDE_PLUGIN_ROOT})";
 
     try {
       const plugin = installedPlugin(root);
@@ -280,15 +280,18 @@ describe("brokenLinkTargets", () => {
         "${CLAUDE_PLUGIN_ROOT}#top",
         "\\${CLAUDE_PLUGIN_ROOT}/gone.md",
         "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md?q=${CLAUDE_PLUGIN_ROOT}",
       ]);
       expect(targetsIn("agents/reviewer.md")).toEqual([
         "${CLAUDE_SKILL_DIR}/gone.md",
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
         "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md?q=${CLAUDE_PLUGIN_ROOT}",
       ]);
       expect(targetsIn("skills/demo/SKILL.md")).toEqual([
         "${CLAUDE_PLUGIN_ROOT}-old/README.md",
         "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md",
+        "&#36;{CLAUDE_PLUGIN_ROOT}/gone.md?q=${CLAUDE_PLUGIN_ROOT}",
       ]);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -416,6 +419,14 @@ describe("linkProblems", () => {
 });
 
 describe("variablePaths", () => {
+  test("parses frontmatter once when no value decodes to a variable, whatever its escapes", () => {
+    const markdown = `---\ndescription: "${String.raw`\x41`.repeat(20_000)}"\n---\nBody`;
+    const started = performance.now();
+
+    expect(variablePaths(markdown)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   test("reads each path as a Markdown parser reads the text around it", () => {
     const markdown = [
       "---",
@@ -708,6 +719,8 @@ describe("variablePaths", () => {
       'echo "Set PATH=${CLAUDE_PLUGIN_ROOT}/notes/README.md"',
       'CDPATH="${CLAUDE_PLUGIN_ROOT}/cd-folder"',
       "env PATH=/usr/bin:${CLAUDE_PLUGIN_ROOT}/env-bin make",
+      'env -u HOME PATH="${CLAUDE_PLUGIN_ROOT}/unset-bin:/usr/bin" make',
+      `sh -c 'cat "'"\${CLAUDE_PLUGIN_ROOT}"'/notes/spliced.md"'`,
       "```",
       "```console",
       "$ echo 'start'",
@@ -764,10 +777,12 @@ describe("variablePaths", () => {
       { path: "/notes/README.md", line: 75 },
       { path: "/cd-folder/", line: 76 },
       { path: "/env-bin/", line: 77 },
-      { path: "/notes/found.md", line: 82 },
-      { path: "/notes/prompted.md,old", line: 83 },
-      { path: "/notes/pct.md", line: 84 },
-      { path: "/scripts/run.sh", line: 85 },
+      { path: "/unset-bin/", line: 78 },
+      { path: "/notes/spliced.md", line: 79 },
+      { path: "/notes/found.md", line: 84 },
+      { path: "/notes/prompted.md,old", line: 85 },
+      { path: "/notes/pct.md", line: 86 },
+      { path: "/scripts/run.sh", line: 87 },
     ]);
   });
 
@@ -1083,11 +1098,11 @@ describe("installedPlugin", () => {
   test("skips a tracked file since replaced by a folder", async () => {
     const root = await gitRepo({ "README.md": "", docs: "" });
 
-    Bun.spawnSync(["git", "add", "."], { cwd: root });
-    await rm(join(root, "docs"));
-    await mkdir(join(root, "docs"));
-
     try {
+      expect(stagedFiles(root)).toEqual(["README.md", "docs"]);
+      await rm(join(root, "docs"));
+      await mkdir(join(root, "docs"));
+
       const { files, folders } = installedPlugin(root);
 
       expect([...files]).toEqual(["README.md"]);
@@ -1100,17 +1115,29 @@ describe("installedPlugin", () => {
   test("skips a tracked file under a folder since replaced by a file", async () => {
     const root = await gitRepo({ "notes/draft.md": "" });
 
-    Bun.spawnSync(["git", "add", "."], { cwd: root });
-    await rm(join(root, "notes"), { recursive: true });
-    await Bun.write(join(root, "notes"), "");
-
     try {
+      expect(stagedFiles(root)).toEqual(["notes/draft.md"]);
+      await rm(join(root, "notes"), { recursive: true });
+      await Bun.write(join(root, "notes"), "");
+
       expect([...installedPlugin(root).files]).toEqual(["notes"]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 });
+
+/** Stages every file, whatever the ignore rules say, and lists the index. */
+function stagedFiles(root: string): string[] {
+  expect(
+    Bun.spawnSync(["git", "add", "--force", "."], { cwd: root }).exitCode,
+  ).toBe(0);
+
+  return Bun.spawnSync(["git", "ls-files"], { cwd: root })
+    .stdout.toString()
+    .split("\n")
+    .filter((path) => path !== "");
+}
 
 function commandHook(command: string): { type: string; command: string } {
   return { type: "command", command };
@@ -1206,6 +1233,8 @@ describe("hookCommandPaths", () => {
               String.raw`if sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/if.sh"'; then :; fi`,
               'sh -c "cat $CLAUDE_PLUGIN_ROOT/scripts/READ\\\nME.md"',
               String.raw`env LABEL='release notes' sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/labeled.sh"'`,
+              String.raw`> /dev/null sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/redirected.sh"'`,
+              String.raw`2>&1 sh -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/both.sh"'`,
             ].map(commandHook),
           },
         ],
@@ -1220,6 +1249,8 @@ describe("hookCommandPaths", () => {
       "/scripts/if.sh",
       "/scripts/README.md",
       "/scripts/labeled.sh",
+      "/scripts/redirected.sh",
+      "/scripts/both.sh",
     ]);
   });
 
@@ -1282,6 +1313,13 @@ describe("hookCommandPaths", () => {
                 type: "command",
                 command: "env",
                 args: ["-S", "sh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/split.md'"],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  '--split-string=cat "${CLAUDE_PLUGIN_ROOT}/notes/split-eq.md"',
+                ],
               },
               {
                 type: "command",
@@ -1385,6 +1423,11 @@ describe("hookCommandPaths", () => {
         kind: "shell",
       },
       { path: "/notes/split.md", knownPath: "/notes/split.md", kind: "shell" },
+      {
+        path: "/notes/split-eq.md",
+        knownPath: "/notes/split-eq.md",
+        kind: "shell",
+      },
       { path: "/notes/sudo.md", knownPath: "/notes/sudo.md", kind: "shell" },
       { path: "/notes/env.md", knownPath: "/notes/env.md", kind: "shell" },
       {
