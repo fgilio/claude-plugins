@@ -488,38 +488,40 @@ function pathInDestination(
   return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
 
-/** Marks a group in openQuoteAt's stack, where a quote marks $( ). */
-const GROUP = "(";
-
 /**
  * The quote a line of shell leaves open at its end, "#" when it ends in a
- * comment, or "". A command substitution, $( ), reads in a quote context
- * of its own, even inside double quotes.
+ * comment, or "". A command substitution, $( ) or ` `, reads in a quote
+ * context of its own, even inside double quotes.
  */
 function openQuoteAt(line: string): string {
-  const outer: string[] = [];
+  // Each open substitution or group, with what closes it and the quote to
+  // return to.
+  const outer: { closer: string; quote: string }[] = [];
   let quote = "";
 
   for (let index = 0; index < line.length; index++) {
     const char = line.charAt(index);
+    const closer = outer.at(-1)?.closer;
 
     if (quote === "'") {
       quote = char === "'" ? "" : quote;
     } else if (char === "\\") {
       index++;
     } else if (char === "$" && line.charAt(index + 1) === "(") {
-      outer.push(quote);
+      outer.push({ closer: ")", quote });
       quote = "";
       index++;
+    } else if (char === "`" && quote === "" && closer === "`") {
+      quote = outer.pop()?.quote ?? "";
+    } else if (char === "`") {
+      outer.push({ closer: "`", quote });
+      quote = "";
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
     } else if (char === "(" && outer.length > 0) {
-      // A group inside a substitution closes before the substitution does.
-      outer.push(GROUP);
-    } else if (char === ")" && outer.length > 0) {
-      const closed = outer.pop();
-
-      quote = closed === GROUP || closed === undefined ? "" : closed;
+      outer.push({ closer: ")", quote });
+    } else if (char === ")" && closer === ")") {
+      quote = outer.pop()?.quote ?? "";
     } else if (char === '"' || char === "'") {
       quote = char;
     } else if (
@@ -538,7 +540,7 @@ function openQuoteAt(line: string): string {
  * The characters that end an unquoted word: a shell's own in a shell
  * block, and the punctuation that ends a path in other code.
  */
-const WORD_END = {
+const WORD_END: Record<"code" | "shell", string> = {
   shell: String.raw`\s"'\x60()<>|;&\\`,
   code: String.raw`\s"'\x60()\]<>|,;:#!&\\`,
 };
@@ -548,13 +550,13 @@ const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
 
 /**
  * The shell word at the start of a line, up to the first unquoted
- * character in wordEnd. Quotes and escapes keep a glob or a "$" in it
+ * character in WORD_END for its kind. Quotes and escapes keep a glob or a "$" in it
  * literal, while a placeholder such as <name>, an unquoted glob or a
  * variable leaves it open.
  */
-function shellWord(text: string, wordEnd: string): NamedPath {
+function shellWord(text: string, kind: "code" | "shell"): NamedPath {
   const parts = new RegExp(
-    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|([^${wordEnd}]+)`,
+    String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|([^${WORD_END[kind]}]+)`,
     "y",
   );
   let path = "";
@@ -563,9 +565,9 @@ function shellWord(text: string, wordEnd: string): NamedPath {
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
     const [, single, double, escaped, placeholder, plain] = part;
 
-    // A placeholder such as <name> starts a part of the path. Elsewhere "<"
-    // redirects.
-    if (placeholder !== undefined && !path.endsWith("/")) {
+    // In a shell block, a placeholder such as <name> starts a part of the
+    // path. Elsewhere there "<" redirects.
+    if (kind === "shell" && placeholder !== undefined && !path.endsWith("/")) {
       break;
     }
 
@@ -612,17 +614,11 @@ function shellWord(text: string, wordEnd: string): NamedPath {
 function pathInCode(
   lineBefore: string,
   after: string,
-  wordEnd: string,
+  kind: "code" | "shell",
 ): NamedPath | undefined {
   const lineQuote = openQuoteAt(lineBefore.replaceAll("\\\n", ""));
   const previous = lineBefore.slice(-1);
   const continued = after.replaceAll("\\\n", "");
-  // Inside ${NAME:-default}, the default ends at its closing brace.
-  const isInExpansion =
-    lineBefore.split("${").length > lineBefore.split("}").length;
-  const braceEnd = continued.indexOf("}");
-  const joined =
-    isInExpansion && braceEnd !== -1 ? continued.slice(0, braceEnd) : continued;
 
   if (lineQuote === "#") {
     return pathInText(lineBefore, after);
@@ -632,12 +628,21 @@ function pathInCode(
     lineQuote !== "" && (previous === '"' || previous === "'")
       ? previous
       : lineQuote;
+  // Inside ${NAME:-default}, the default ends at its closing brace, and
+  // the quote around the expansion closes after it.
+  const isInExpansion =
+    lineBefore.split("${").length > lineBefore.split("}").length;
+  const braceEnd = continued.indexOf("}");
+  const joined =
+    isInExpansion && braceEnd !== -1
+      ? `${continued.slice(0, braceEnd)}${quote}`
+      : continued;
   const quoted =
-    quote === "" ? undefined : shellWord(`${quote}${joined}`, wordEnd);
+    quote === "" ? undefined : shellWord(`${quote}${joined}`, kind);
   // A quote that does not close on its line ends the word.
   const word =
     quoted === undefined || quoted.path === ""
-      ? shellWord(joined, wordEnd)
+      ? shellWord(joined, kind)
       : quoted;
 
   return word.path.startsWith("/") ? word : undefined;
@@ -648,8 +653,8 @@ const PATH_READERS: Record<
   (lineBefore: string, after: string) => NamedPath | undefined
 > = {
   text: pathInText,
-  code: (lineBefore, after) => pathInCode(lineBefore, after, WORD_END.code),
-  shell: (lineBefore, after) => pathInCode(lineBefore, after, WORD_END.shell),
+  code: (lineBefore, after) => pathInCode(lineBefore, after, "code"),
+  shell: (lineBefore, after) => pathInCode(lineBefore, after, "shell"),
   link: pathInDestination,
 };
 

@@ -561,6 +561,9 @@ describe("variablePaths", () => {
       "next.md",
       'echo "$( (true); cat ${CLAUDE_PLUGIN_ROOT}/group.md )"',
       'config="${CONFIG:-${CLAUDE_PLUGIN_ROOT}/default.json}"',
+      'cat "${CONFIG:-${CLAUDE_PLUGIN_ROOT}/my config.json}"',
+      'echo "`cat ${CLAUDE_PLUGIN_ROOT}/quoted.md`"',
+      'cat "${CLAUDE_PLUGIN_ROOT}/missing.md"<README.md>/dev/null',
       'cat "\\',
       '${CLAUDE_PLUGIN_ROOT}/notes/my file.md"',
       "```",
@@ -568,7 +571,6 @@ describe("variablePaths", () => {
       "${CLAUDE_PLUGIN_ROOT}/scripts/check.ts:12, then",
       'cat ""${CLAUDE_PLUGIN_ROOT}/README.md "other"',
       'echo "$(cat "${CLAUDE_PLUGIN_ROOT}/notes.md")"',
-      'cat "${CLAUDE_PLUGIN_ROOT}/missing.md"<README.md>/dev/null',
       "```",
     ].join("\n");
 
@@ -586,11 +588,13 @@ describe("variablePaths", () => {
       { path: "/docs/next.md", line: 8 },
       { path: "/group.md", line: 10 },
       { path: "/default.json", line: 11 },
-      { path: "/notes/my file.md", line: 13 },
-      { path: "/scripts/check.ts", line: 16 },
-      { path: "/README.md", line: 17 },
-      { path: "/notes.md", line: 18 },
-      { path: "/missing.md", line: 19 },
+      { path: "/my config.json", line: 12 },
+      { path: "/quoted.md", line: 13 },
+      { path: "/missing.md", line: 14 },
+      { path: "/notes/my file.md", line: 16 },
+      { path: "/scripts/check.ts", line: 19 },
+      { path: "/README.md", line: 20 },
+      { path: "/notes.md", line: 21 },
     ]);
   });
 
@@ -602,6 +606,7 @@ describe("variablePaths", () => {
       'bun "${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.ts" "${CLAUDE_PLUGIN_ROOT}/docs/\\$file.md"',
       "```",
       "Any of ${CLAUDE_PLUGIN_ROOT}/docs/*.md, or [a list](${CLAUDE_PLUGIN_ROOT}/docs/list%5B1%5D.md).",
+      "Write `${CLAUDE_PLUGIN_ROOT}/docs/file-<version>.json`.",
     ].join("\n");
 
     expect(
@@ -618,6 +623,7 @@ describe("variablePaths", () => {
       { path: "/docs/$file.md", knownPath: "/docs/$file.md" },
       { path: "/docs/*.md", knownPath: "/docs/" },
       { path: "/docs/list[1].md", knownPath: "/docs/list[1].md" },
+      { path: "/docs/file-<version>.json", knownPath: "/docs/" },
     ]);
   });
 
