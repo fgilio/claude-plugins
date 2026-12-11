@@ -12,7 +12,7 @@
 // The repository defaults to the working directory, so CI can run the
 // hub's copy against the repository it checks. The repository root is the
 // plugin root, as in every fleet repository.
-import { existsSync, lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { filesGitWouldCommit, pathsGitWouldCommit } from "./git-files";
@@ -104,7 +104,8 @@ const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
 const PATH_VARIABLE = /\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/g;
 
-const LEADING_VARIABLE = /^\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}/;
+/** A variable that starts a path, alone or before its first "/". */
+const LEADING_VARIABLE = /^\$\{(CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}(?:\/|$)/;
 
 const OPEN_TAG = "\uE001";
 
@@ -242,6 +243,19 @@ export function isInside(folder: string, path: string): boolean {
 }
 
 /**
+ * The working tree entry at a path, a link itself included, or undefined
+ * when none opens: a deleted file, or one under a folder since replaced by
+ * a file.
+ */
+function entryAt(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The plugin at this root as an install holds it: each file a commit could
  * carry, and each folder above one. A file only this machine has (ignored,
  * or in a nested checkout such as CI's copy of the hub) is not part of it.
@@ -253,7 +267,7 @@ export function installedPlugin(root: string): InstalledPlugin {
 
   for (const file of pathsGitWouldCommit(root, ["."])) {
     // lstat keeps a link to nothing, which symbolicLinkProblems reports.
-    const entry = lstatSync(join(root, file), { throwIfNoEntry: false });
+    const entry = entryAt(join(root, file));
 
     // git lists a nested repository as its folder, and never commits it.
     if (file.endsWith("/") || entry === undefined) {
@@ -466,6 +480,9 @@ function pathInDestination(
   return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
 
+/** Marks a group in openQuoteAt's stack, where a quote marks $( ). */
+const GROUP = "(";
+
 /**
  * The quote a line of shell leaves open at its end, "#" when it ends in a
  * comment, or "". A command substitution, $( ), reads in a quote context
@@ -488,8 +505,13 @@ function openQuoteAt(line: string): string {
       index++;
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
+    } else if (char === "(" && outer.length > 0) {
+      // A group inside a substitution closes before the substitution does.
+      outer.push(GROUP);
     } else if (char === ")" && outer.length > 0) {
-      quote = outer.pop() ?? "";
+      const closed = outer.pop();
+
+      quote = closed === GROUP || closed === undefined ? "" : closed;
     } else if (char === '"' || char === "'") {
       quote = char;
     } else if (
@@ -837,7 +859,8 @@ export function variablePathProblems(
         variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
       // A link resolves its destination before it opens, as a URL does.
       const resolved = join(folder, named);
-      const steps = kind === "link" ? [resolved] : pathSteps(folder, named);
+      // Past a placeholder or variable, only the command knows where it goes.
+      const steps = kind === "link" ? [resolved] : pathSteps(folder, knownPath);
       const problem = (message: string): PluginProblem[] => [
         { path, line, message: `names \${${variable}}${named}, ${message}` },
       ];

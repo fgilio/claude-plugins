@@ -262,7 +262,7 @@ describe("brokenLinkTargets", () => {
       "skills/demo/SKILL.md": "",
     });
     const markdown =
-      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md)";
+      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md) [sibling](${CLAUDE_PLUGIN_ROOT}-old/README.md)";
 
     try {
       const plugin = installedPlugin(root);
@@ -272,11 +272,15 @@ describe("brokenLinkTargets", () => {
       expect(targetsIn("README.md")).toEqual([
         "${CLAUDE_PLUGIN_ROOT}/gone.md",
         "${CLAUDE_SKILL_DIR}/gone.md",
+        "${CLAUDE_PLUGIN_ROOT}-old/README.md",
       ]);
       expect(targetsIn("agents/reviewer.md")).toEqual([
         "${CLAUDE_SKILL_DIR}/gone.md",
+        "${CLAUDE_PLUGIN_ROOT}-old/README.md",
       ]);
-      expect(targetsIn("skills/demo/SKILL.md")).toEqual([]);
+      expect(targetsIn("skills/demo/SKILL.md")).toEqual([
+        "${CLAUDE_PLUGIN_ROOT}-old/README.md",
+      ]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -549,6 +553,7 @@ describe("variablePaths", () => {
       'tool "--config=${CLAUDE_PLUGIN_ROOT}/my config.json"',
       "cat ${CLAUDE_PLUGIN_ROOT}/docs/report,final.md ${CLAUDE_PLUGIN_ROOT}/docs/\\",
       "next.md",
+      'echo "$( (true); cat ${CLAUDE_PLUGIN_ROOT}/group.md )"',
       'cat "\\',
       '${CLAUDE_PLUGIN_ROOT}/notes/my file.md"',
       "```",
@@ -572,11 +577,12 @@ describe("variablePaths", () => {
       { path: "/my config.json", line: 7 },
       { path: "/docs/report,final.md", line: 8 },
       { path: "/docs/next.md", line: 8 },
-      { path: "/notes/my file.md", line: 11 },
-      { path: "/scripts/check.ts", line: 14 },
-      { path: "/README.md", line: 15 },
-      { path: "/notes.md", line: 16 },
-      { path: "/missing.md", line: 17 },
+      { path: "/group.md", line: 10 },
+      { path: "/notes/my file.md", line: 12 },
+      { path: "/scripts/check.ts", line: 15 },
+      { path: "/README.md", line: 16 },
+      { path: "/notes.md", line: 17 },
+      { path: "/missing.md", line: 18 },
     ]);
   });
 
@@ -663,6 +669,19 @@ describe("installedPlugin", () => {
         "references/guide.md",
       ]);
       expect([...folders].toSorted()).toEqual(["", "references"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  test("skips a tracked file under a folder since replaced by a file", async () => {
+    const root = await gitRepo({ "notes/draft.md": "" });
+
+    Bun.spawnSync(["git", "add", "."], { cwd: root });
+    await rm(join(root, "notes"), { recursive: true });
+    await Bun.write(join(root, "notes"), "");
+
+    try {
+      expect([...installedPlugin(root).files]).toEqual(["notes"]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -788,6 +807,7 @@ describe("variablePathProblems", () => {
             "See [a list](${CLAUDE_PLUGIN_ROOT}/references/list%5B1%5D.md).",
             "Read ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md.",
             "List ${CLAUDE_PLUGIN_ROOT}/references/guide.md/. here.",
+            "Read ${CLAUDE_PLUGIN_ROOT}/$subdir/../../README.md.",
           ].join("\n"),
         ),
       ).toEqual([
