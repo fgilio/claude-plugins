@@ -427,11 +427,18 @@ describe("variablePaths", () => {
     ).toEqual([{ path: "/scripts/", kind: "code" }]);
   });
 
-  test("parses frontmatter once when no value decodes to a variable, whatever its escapes", () => {
-    const markdown = `---\ndescription: "${String.raw`\x41`.repeat(20_000)}"\n---\nBody`;
+  test("tries only the frontmatter escapes inside a variable's spelling", () => {
+    const escapes = String.raw`\x41`.repeat(20_000);
     const started = performance.now();
 
-    expect(variablePaths(markdown)).toEqual([]);
+    expect(variablePaths(`---\ndescription: "${escapes}"\n---\nBody`)).toEqual(
+      [],
+    );
+    expect(
+      variablePaths(
+        `---\ndescription: "${escapes}"\nargument-hint: \${CLAUDE_PLUGIN_ROOT}/x.md\n---\nBody`,
+      ).map(({ path }) => path),
+    ).toEqual(["/x.md"]);
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
@@ -739,6 +746,7 @@ describe("variablePaths", () => {
       "me@box:~$ cat ${CLAUDE_PLUGIN_ROOT}/notes/prompted.md,old",
       "50% ${CLAUDE_PLUGIN_ROOT}/notes/pct.md,",
       "$ wc -l ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh && echo 'done'",
+      "me@box:~/repo$ cat ${CLAUDE_PLUGIN_ROOT}/notes/my\\ guide.md",
       "```",
     ].join("\n");
 
@@ -795,6 +803,7 @@ describe("variablePaths", () => {
       { path: "/notes/prompted.md,old", line: 87 },
       { path: "/notes/pct.md", line: 88 },
       { path: "/scripts/run.sh", line: 89 },
+      { path: "/notes/my guide.md", line: 90 },
     ]);
   });
 
@@ -1231,6 +1240,43 @@ describe("hookPathProblems", () => {
 });
 
 describe("hookCommandPaths", () => {
+  test("leaves a shell-form PowerShell command unread, in hooks.json and in frontmatter", () => {
+    const command = "& '${CLAUDE_PLUGIN_ROOT}/docs/report''s guide.md'";
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              { type: "command", command, shell: "powershell" },
+              {
+                type: "command",
+                command: "pwsh",
+                args: ["${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1"],
+                shell: "powershell",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const markdown = [
+      "---",
+      "hooks:",
+      "  SessionStart:",
+      "    - hooks:",
+      "        - type: command",
+      `          command: "${command}"`,
+      "          shell: powershell",
+      "---",
+      "Body",
+    ].join("\n");
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/scripts/run.ps1",
+    ]);
+    expect(variablePaths(markdown)).toEqual([]);
+  });
+
   test("expands a bare variable in each shell a -c script passes through", () => {
     const json = JSON.stringify({
       hooks: {
@@ -1333,6 +1379,23 @@ describe("hookCommandPaths", () => {
                 command: "env",
                 args: [
                   '--split-string=cat "${CLAUDE_PLUGIN_ROOT}/notes/split-eq.md"',
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "PATH=${CLAUDE_PLUGIN_ROOT}/bin:/usr/bin:/bin",
+                  "CLASSPATH=.:${CLAUDE_PLUGIN_ROOT}/lib/tool.jar:/opt",
+                  "tool",
+                ],
+              },
+              {
+                type: "command",
+                command: "cat",
+                args: [
+                  "${CLAUDE_PLUGIN_ROOT}/docs/${RELEASE}.md",
+                  "${CLAUDE_PLUGIN_ROOT}/data/${user_config.name}.json",
                 ],
               },
               {
@@ -1441,6 +1504,18 @@ describe("hookCommandPaths", () => {
         path: "/notes/split-eq.md",
         knownPath: "/notes/split-eq.md",
         kind: "shell",
+      },
+      { path: "/bin/", knownPath: "/bin/", kind: "literal" },
+      { path: "/lib/tool.jar", knownPath: "/lib/tool.jar", kind: "literal" },
+      {
+        path: "/docs/${RELEASE}.md",
+        knownPath: "/docs/${RELEASE}.md",
+        kind: "literal",
+      },
+      {
+        path: "/data/${user_config.name}.json",
+        knownPath: "/data/",
+        kind: "literal",
       },
       { path: "/notes/sudo.md", knownPath: "/notes/sudo.md", kind: "shell" },
       { path: "/notes/env.md", knownPath: "/notes/env.md", kind: "shell" },

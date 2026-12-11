@@ -167,8 +167,11 @@ const SCRIPT_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh)$/i;
 /** The languages of a shell transcript, where output sits between commands. */
 const TRANSCRIPT_LANGUAGE = /^(?:console|shellsession)$/i;
 
-/** The prompt before a command in a transcript, as in "$ " or "me@box:~$ ". */
-const PROMPT = /^\s*(?:\[[^\]\n]*\]|\S*[@:~\\])?[$#%>] /;
+/**
+ * The prompt before a command in a transcript, as in "$ ", "me@box:~$ " or
+ * "me@box:~/repo$ ".
+ */
+const PROMPT = /^\s*(?:\[[^\]\n]*\]|\S*[@:~\\]\S*)?[$#%>] /;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -557,14 +560,24 @@ function prosePath(before: string, after: string): string | undefined {
  * from another variable on.
  */
 function pathInLiteral(
-  _textBefore: string,
+  textBefore: string,
   after: string,
 ): NamedPath | undefined {
   if (!after.startsWith("/")) {
     return undefined;
   }
 
-  return { path: after, knownPath: foldersBefore(after, after.indexOf("${")) };
+  // An assignment such as PATH=<root>/bin:/usr/bin, which env consumes,
+  // lists entries.
+  const list = LITERAL_PATH_LIST.exec(textBefore)?.[1];
+  const entry = list === undefined ? after : (after.split(":")[0] ?? "");
+  const path =
+    FOLDER_LISTS.has(list ?? "") && !entry.endsWith("/") ? `${entry}/` : entry;
+
+  return {
+    path,
+    knownPath: foldersBefore(path, path.search(EXEC_FORM_PLACEHOLDER)),
+  };
 }
 
 function pathInText(lineBefore: string, after: string): NamedPath | undefined {
@@ -651,6 +664,16 @@ function assignedList(textBefore: string): string | undefined {
 
   return isAssignment ? assignment[1] : undefined;
 }
+
+/** A PATH-style assignment as one exec-form argument, up to the text's end. */
+const LITERAL_PATH_LIST = /^([A-Za-z_]*PATH)=(?:[^:]*:)*$/;
+
+/**
+ * A placeholder Claude Code substitutes in an exec-form argument. Any other
+ * ${NAME} stays as written, since no shell runs.
+ */
+const EXEC_FORM_PLACEHOLDER =
+  /\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_DATA|user_config\.[^}]*)\}/;
 
 /** The lists whose entries are folders, where a file never counts. */
 const FOLDER_LISTS = new Set([
@@ -1687,6 +1710,37 @@ export function variablePaths(markdown: string): VariablePath[] {
 /** A YAML hex escape of a printable ASCII character. */
 const YAML_HEX_ESCAPE = /\\(?:x|u00|U000000)([2-7][\da-f])/gi;
 
+/**
+ * The hex escapes that fall inside a variable's spelling once every escape
+ * is written out. Only these can hide a variable, so only these are tried.
+ */
+function escapesInVariables(yaml: string): RegExpExecArray[] {
+  const escapes = [...yaml.matchAll(YAML_HEX_ESCAPE)];
+  const writtenAt: number[] = [];
+  let written = "";
+  let consumed = 0;
+
+  for (const { index, 0: escape, 1: hex = "" } of escapes) {
+    written += yaml.slice(consumed, index);
+    writtenAt.push(written.length);
+    written += String.fromCodePoint(Number.parseInt(hex, 16));
+    consumed = index + escape.length;
+  }
+
+  const variables = [
+    ...`${written}${yaml.slice(consumed)}`.matchAll(PATH_VARIABLE),
+  ].map(({ index, 0: variable }) => ({
+    start: index,
+    end: index + variable.length,
+  }));
+
+  return escapes.filter((_escape, position) => {
+    const at = writtenAt[position] ?? -1;
+
+    return variables.some(({ start, end }) => at >= start && at < end);
+  });
+}
+
 /** What YAML text decodes to, or undefined when it does not parse. */
 function yamlMeaning(yaml: string): { value: unknown } | undefined {
   try {
@@ -1704,24 +1758,20 @@ function yamlMeaning(yaml: string): { value: unknown } | undefined {
  * written. Each line keeps its number.
  */
 function withFrontmatterEscapesSpelledOut(markdown: string): string {
-  const frontmatter = FRONTMATTER.exec(markdown);
-  const yaml = frontmatter?.[1];
-  const meaning = yaml === undefined ? undefined : yamlMeaning(yaml);
+  const yaml = FRONTMATTER.exec(markdown)?.[1];
 
-  if (yaml === undefined || meaning === undefined) {
+  if (yaml === undefined) {
     return markdown;
   }
 
-  // An escape can hide a variable only where the values decode to one.
-  const decodesVariable = yamlStrings(meaning.value, "", undefined).some(
-    ({ text }) => text.search(PATH_VARIABLE) !== -1,
-  );
+  const candidates = escapesInVariables(yaml);
+  const meaning = candidates.length === 0 ? undefined : yamlMeaning(yaml);
 
-  if (!decodesVariable) {
+  if (meaning === undefined) {
     return markdown;
   }
 
-  const spelled = [...yaml.matchAll(YAML_HEX_ESCAPE)].reduceRight(
+  const spelled = candidates.reduceRight(
     (text, { index, 0: escape, 1: hex = "" }) => {
       const char = String.fromCodePoint(Number.parseInt(hex, 16));
       const written = `${text.slice(0, index)}${char}${text.slice(index + escape.length)}`;
@@ -1760,6 +1810,14 @@ function withJsonEscapesSpelledOut(json: string): string {
  * which passes the command and each argument as written. Without, a shell
  * reads the command.
  */
+/**
+ * Whether a hook runs its command in PowerShell, whose quoting differs from
+ * a POSIX shell's. The checks leave such a command unread.
+ */
+function isPowerShellHook(hook: unknown): boolean {
+  return isRecord(hook) && hook["shell"] === "powershell";
+}
+
 function commandHookPassages(hook: unknown): Passage[] {
   if (!isRecord(hook) || typeof hook["command"] !== "string") {
     return [];
@@ -1769,7 +1827,7 @@ function commandHookPassages(hook: unknown): Passage[] {
   const args: unknown = hook["args"];
 
   if (!Array.isArray(args)) {
-    return [{ text: command, kind: "shell" }];
+    return isPowerShellHook(hook) ? [] : [{ text: command, kind: "shell" }];
   }
 
   const script = execFormScript(command, args);
@@ -1952,10 +2010,11 @@ function frontmatterPassages(
 
   return isRecord(fields)
     ? Object.entries(fields).flatMap(([field, value]) =>
-        yamlStrings(value, field, fields).map(({ text, key, holder }) => ({
-          text,
-          kind: frontmatterKind(field, key, holder, text),
-        })),
+        yamlStrings(value, field, fields).flatMap(({ text, key, holder }) => {
+          const kind = frontmatterKind(field, key, holder, text);
+
+          return kind === undefined ? [] : [{ text, kind }];
+        }),
       )
     : yamlStrings(fields, "", undefined).map(({ text }) => ({
         text,
@@ -1968,7 +2027,7 @@ function frontmatterKind(
   key: string,
   holder: unknown,
   text: string,
-): PathKind {
+): PathKind | undefined {
   if (field === "allowed-tools") {
     return "code";
   }
@@ -1986,7 +2045,11 @@ function frontmatterKind(
       : "literal";
   }
 
-  return key === "command" ? "shell" : "text";
+  if (key !== "command") {
+    return "text";
+  }
+
+  return isPowerShellHook(holder) ? undefined : "shell";
 }
 
 /**
