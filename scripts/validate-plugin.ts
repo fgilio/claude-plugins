@@ -902,11 +902,13 @@ function nestedScript(
   const words = (
     textBefore
       .slice(0, quoteStart)
+      .replaceAll("\\\n", "")
       .split(/[;&|(`\n]/)
       .at(-1) ?? ""
   )
     .trim()
-    .split(/\s+/);
+    .split(/\s+/)
+    .map(withQuotesRemoved);
   const start = words.findIndex((word) => !COMMAND_PREFIX.test(word));
   const [shell = "", ...args] = start === -1 ? [] : words.slice(start);
 
@@ -921,7 +923,8 @@ function nestedScript(
     (isDouble ? /^(?:[^"\\]|\\.)*/ : /^[^']*/).exec(after)?.[0] ?? "";
 
   return {
-    textBefore: unquoted(textBefore.slice(quoteStart + 1)),
+    // A backslash before the variable's "$" comes off with the quoting.
+    textBefore: unquoted(`${textBefore.slice(quoteStart + 1)}$`).slice(0, -1),
     after: unquoted(rest),
   };
 }
@@ -1085,8 +1088,12 @@ function pathInCode(
   const context = shellContextAt(textBefore);
   const previous = textBefore.slice(-1);
 
+  // An unquoted heredoc body joins a line its backslash continues.
   if (context.isProse) {
-    return pathInText(textBefore, after);
+    return pathInText(
+      textBefore,
+      context.expands ? after.replaceAll("\\\n", "") : after,
+    );
   }
 
   const script = nestedScript(textBefore, after);
@@ -1101,7 +1108,10 @@ function pathInCode(
       : context.quote;
   // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
-  const list = kind === "shell" ? PATH_LIST.exec(textBefore)?.[1] : undefined;
+  const list =
+    kind === "shell"
+      ? PATH_LIST.exec(textBefore.replaceAll("\\\n", ""))?.[1]
+      : undefined;
   const listed = list === undefined ? undefined : after.split(":")[0];
   const element =
     listed === undefined
@@ -1422,16 +1432,20 @@ function reachesCommand(
     return true;
   }
 
-  if (kind !== "shell" || isEscaped(`${textBefore}$`, textBefore.length)) {
+  if (kind !== "shell") {
     return false;
   }
 
-  // The shell a -c script runs in expands the variable itself.
+  // Each shell a -c script passes through can expand the variable.
+  const expands =
+    !isEscaped(`${textBefore}$`, textBefore.length) &&
+    shellContextAt(textBefore).expands;
   const script = nestedScript(textBefore, "");
 
-  return script === undefined
-    ? shellContextAt(textBefore).expands
-    : reachesCommand(variable, kind, script.textBefore);
+  return (
+    expands ||
+    (script !== undefined && reachesCommand(variable, kind, script.textBefore))
+  );
 }
 
 /**

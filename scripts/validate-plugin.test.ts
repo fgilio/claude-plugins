@@ -696,6 +696,12 @@ describe("variablePaths", () => {
       "env DEBUG=1 sh -c 'wc -c ${CLAUDE_PLUGIN_ROOT}/notes/prefixed.md && true'",
       'PATH="/opt/My Tools:${CLAUDE_PLUGIN_ROOT}/later-bin:$PATH"',
       "CLASSPATH=${CLAUDE_PLUGIN_ROOT}/lib/tool.jar:. java Main",
+      "PATH=/usr/bin:\\",
+      '"${CLAUDE_PLUGIN_ROOT}/notes/README.md:$PATH" env',
+      "cat <<EOF",
+      "See ${CLAUDE_PLUGIN_ROOT}/notes/READ\\",
+      "ME.md",
+      "EOF",
       "```",
       "```console",
       "$ echo 'start'",
@@ -744,10 +750,12 @@ describe("variablePaths", () => {
       { path: "/notes/prefixed.md", line: 63 },
       { path: "/later-bin/", line: 64 },
       { path: "/lib/tool.jar", line: 65 },
-      { path: "/notes/found.md", line: 70 },
-      { path: "/notes/prompted.md,old", line: 71 },
-      { path: "/notes/pct.md", line: 72 },
-      { path: "/scripts/run.sh", line: 73 },
+      { path: "/notes/README.md/", line: 67 },
+      { path: "/notes/README.md", line: 69 },
+      { path: "/notes/found.md", line: 76 },
+      { path: "/notes/prompted.md,old", line: 77 },
+      { path: "/notes/pct.md", line: 78 },
+      { path: "/scripts/run.sh", line: 79 },
     ]);
   });
 
@@ -1172,6 +1180,31 @@ describe("hookPathProblems", () => {
 });
 
 describe("hookCommandPaths", () => {
+  test("expands a bare variable in each shell a -c script passes through", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              String.raw`sh -c "cat '$CLAUDE_PLUGIN_ROOT/scripts/outer.sh'"`,
+              String.raw`sh -c "cat \"\$CLAUDE_PLUGIN_ROOT/scripts/inner.sh\""`,
+              String.raw`sh -c 'cat "\$CLAUDE_PLUGIN_ROOT/scripts/never.sh"'`,
+              String.raw`"/bin/sh" -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/quoted-shell.sh'`,
+              "sh \\\n  -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/continued.sh'",
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/scripts/outer.sh",
+      "/scripts/inner.sh",
+      "/scripts/quoted-shell.sh",
+      "/scripts/continued.sh",
+    ]);
+  });
+
   test("reads an exec-form hook's command and args as written", () => {
     const json = JSON.stringify({
       hooks: {
