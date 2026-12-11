@@ -130,6 +130,15 @@ const PATH_IN_TEXT = /^\/(?:<[^\s<>/]*>|[^\s"'`()\]<>|,;:#!])*/;
  */
 const OPEN_PART = /[<*?{[$]/;
 
+/**
+ * The spans Claude Code runs as shell commands before the model reads the
+ * file: a block opened with ```!, and !`command` at the start of a line
+ * or after a space.
+ */
+const EXECUTED_BLOCK = /```!\s*\n?[\s\S]*?\n?```/g;
+
+const EXECUTED_SPAN = /(?<=^|\s)!`[^`]+`/gm;
+
 /** The languages of a code block that a shell reads. */
 const SHELL_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh|console|shellsession)$/i;
 
@@ -495,37 +504,77 @@ function pathInDestination(
   return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
 
-/** Where a line of shell leaves off. */
+/** Where shell text leaves off. */
 interface ShellContext {
-  /** The quote left open, "#" in a comment, or "". */
+  /** The quote left open, or "". */
   quote: string;
-  /** Whether the line ends inside ${ }, such as the default of ${NAME:-default}. */
-  isInExpansion: boolean;
+  /** Whether the text ends in a comment or a heredoc body, which read as prose. */
+  isProse: boolean;
+  /** What closes each open substitution, group or ${ }, innermost last. */
+  closers: string[];
+}
+
+/** A heredoc operator and its delimiter, quoted or not. */
+const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;&|<>()]+))/y;
+
+/**
+ * Where the heredoc bodies that start at a line end, or -1 when the text
+ * ends inside one. A delimiter line counts once its line break follows.
+ */
+function heredocBodiesEnd(
+  text: string,
+  start: number,
+  heredocs: { delimiter: string; stripsIndent: boolean }[],
+): number {
+  let lineStart = start;
+
+  for (const { delimiter, stripsIndent } of heredocs) {
+    for (;;) {
+      const lineEnd = text.indexOf("\n", lineStart);
+
+      if (lineEnd === -1) {
+        return -1;
+      }
+
+      const line = text.slice(lineStart, lineEnd);
+
+      lineStart = lineEnd + 1;
+
+      // The Markdown parser expands tabs to spaces, so <<- strips both.
+      if ((stripsIndent ? line.trimStart() : line) === delimiter) {
+        break;
+      }
+    }
+  }
+
+  return lineStart;
 }
 
 /**
- * Reads a line of shell to its end. A command substitution, $( ) or ` `,
- * reads in a quote context of its own, even inside double quotes.
+ * Reads shell text to its end. A command substitution, $( ) or ` `, reads
+ * in a quote context of its own, even inside double quotes.
  */
-function shellContextAt(line: string): ShellContext {
+function shellContextAt(text: string): ShellContext {
+  const prose = { quote: "", isProse: true, closers: [] };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
   const outer: { closer: string; quote: string }[] = [];
+  const heredocs: { delimiter: string; stripsIndent: boolean }[] = [];
   let quote = "";
 
-  for (let index = 0; index < line.length; index++) {
-    const char = line.charAt(index);
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
     const opened = outer.at(-1);
 
     if (quote === "'") {
       quote = char === "'" ? "" : quote;
     } else if (char === "\\") {
       index++;
-    } else if (char === "$" && line.charAt(index + 1) === "(") {
+    } else if (char === "$" && text.charAt(index + 1) === "(") {
       outer.push({ closer: ")", quote });
       quote = "";
       index++;
-    } else if (char === "$" && line.charAt(index + 1) === "{") {
+    } else if (char === "$" && text.charAt(index + 1) === "{") {
       outer.push({ closer: "}", quote });
       index++;
     } else if (
@@ -541,6 +590,24 @@ function shellContextAt(line: string): ShellContext {
       quote = "";
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
+    } else if (char === "\n" && heredocs.length > 0) {
+      const bodiesEnd = heredocBodiesEnd(text, index + 1, heredocs.splice(0));
+
+      if (bodiesEnd === -1) {
+        return prose;
+      }
+
+      index = bodiesEnd - 1;
+    } else if (text.startsWith("<<", index) && !text.startsWith("<<<", index)) {
+      HEREDOC.lastIndex = index;
+
+      const [heredoc, dash, single, double, plain] = HEREDOC.exec(text) ?? [];
+      const delimiter = single ?? double ?? plain;
+
+      if (heredoc !== undefined && delimiter !== undefined) {
+        heredocs.push({ delimiter, stripsIndent: dash === "-" });
+        index += heredoc.length - 1;
+      }
     } else if (char === "(" && outer.length > 0) {
       outer.push({ closer: ")", quote });
     } else if (char === ")" && opened?.closer === ")") {
@@ -550,13 +617,19 @@ function shellContextAt(line: string): ShellContext {
     } else if (
       char === "#" &&
       outer.length === 0 &&
-      /^\s?$/.test(line.charAt(index - 1))
+      /^\s?$/.test(text.charAt(index - 1))
     ) {
-      return { quote: "#", isInExpansion: false };
+      const lineEnd = text.indexOf("\n", index);
+
+      if (lineEnd === -1) {
+        return prose;
+      }
+
+      index = lineEnd - 1;
     }
   }
 
-  return { quote, isInExpansion: outer.at(-1)?.closer === "}" };
+  return { quote, isProse: false, closers: outer.map(({ closer }) => closer) };
 }
 
 /**
@@ -600,13 +673,18 @@ const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
  * literal, while a placeholder such as <name>, an unquoted glob or a
  * variable leaves it open.
  */
-function shellWord(text: string, kind: "code" | "shell"): NamedPath {
+function shellWord(
+  text: string,
+  kind: "code" | "shell",
+  backtickOpens = false,
+): NamedPath {
   const parts = new RegExp(
     String.raw`'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|([^${WORD_END[kind]}]+)`,
     "y",
   );
   let path = "";
   let open = -1;
+  let end = 0;
 
   for (let part = parts.exec(text); part !== null; part = parts.exec(text)) {
     const [, single, double, escaped, placeholder, plain] = part;
@@ -634,7 +712,7 @@ function shellWord(text: string, kind: "code" | "shell"): NamedPath {
       openAt = single.search(/</);
     } else if (double !== undefined) {
       // An escape counts as one character, as it does in the literal.
-      openAt = double.replace(ESCAPE_IN_DOUBLE_QUOTES, "_").search(/[<$]/);
+      openAt = double.replace(ESCAPE_IN_DOUBLE_QUOTES, "_").search(/[<$`]/);
     }
 
     if (open === -1 && openAt !== -1) {
@@ -642,6 +720,11 @@ function shellWord(text: string, kind: "code" | "shell"): NamedPath {
     }
 
     path += literal;
+    end = parts.lastIndex;
+  }
+
+  if (backtickOpens && open === -1 && text.charAt(end) === "`") {
+    open = path.length;
   }
 
   return { path, knownPath: foldersBefore(path, open) };
@@ -658,43 +741,53 @@ function shellWord(text: string, kind: "code" | "shell"): NamedPath {
  * as prose.
  */
 function pathInCode(
-  lineBefore: string,
+  textBefore: string,
   after: string,
   kind: "code" | "shell",
 ): NamedPath | undefined {
-  const { quote: lineQuote, isInExpansion } = shellContextAt(
-    lineBefore.replaceAll("\\\n", ""),
-  );
-  const previous = lineBefore.slice(-1);
-  const continued = after.replaceAll("\\\n", "");
+  const context = shellContextAt(textBefore.replaceAll("\\\n", ""));
+  const previous = textBefore.slice(-1);
 
-  if (lineQuote === "#") {
-    return pathInText(lineBefore, after);
+  if (context.isProse) {
+    return pathInText(textBefore, after);
   }
 
   const quote =
-    lineQuote !== "" && (previous === '"' || previous === "'")
+    context.quote !== "" && (previous === '"' || previous === "'")
       ? previous
-      : lineQuote;
-  const joined = isInExpansion ? withoutClosingBrace(continued) : continued;
+      : context.quote;
+  // The word goes on past the closing brace of each ${ } around the path.
+  const expansions =
+    context.closers.length -
+    (context.closers.findLastIndex((closer) => closer !== "}") + 1);
+  const joined = Array.from({ length: expansions }).reduce<string>(
+    (text) => withoutClosingBrace(text),
+    after.replaceAll("\\\n", ""),
+  );
+  // In a shell block, a backtick opens a command substitution unless it
+  // closes the one the path sits in.
+  const backtickOpens = kind === "shell" && context.closers.at(-1) !== "`";
   const quoted =
-    quote === "" ? undefined : shellWord(`${quote}${joined}`, kind);
+    quote === ""
+      ? undefined
+      : shellWord(`${quote}${joined}`, kind, backtickOpens);
   // A quote that does not close on its line ends the word.
   const word =
     quoted === undefined || quoted.path === ""
-      ? shellWord(joined, kind)
+      ? shellWord(joined, kind, backtickOpens)
       : quoted;
 
   return word.path.startsWith("/") ? word : undefined;
 }
 
+/** Each reader takes the text before a variable and the text after it. */
 const PATH_READERS: Record<
   PathKind,
-  (lineBefore: string, after: string) => NamedPath | undefined
+  (textBefore: string, after: string) => NamedPath | undefined
 > = {
   text: pathInText,
-  code: (lineBefore, after) => pathInCode(lineBefore, after, "code"),
-  shell: (lineBefore, after) => pathInCode(lineBefore, after, "shell"),
+  code: (textBefore, after) => pathInCode(textBefore, after, "code"),
+  shell: (textBefore, after) => pathInCode(textBefore, after, "shell"),
   link: pathInDestination,
 };
 
@@ -802,19 +895,33 @@ export function variablePaths(markdown: string): VariablePath[] {
       `${source.slice(0, index)}${OPEN_TAG}${position}${CLOSE_TAG}${source.slice(index)}`,
     markdown,
   );
-  const { text, chunks } = parsedText(tagged.replace(FRONTMATTER, ""));
+  const body = tagged.replace(FRONTMATTER, "");
+  const { text, chunks } = parsedText(body);
+  const executed = new Set(
+    [...body.matchAll(EXECUTED_BLOCK), ...body.matchAll(EXECUTED_SPAN)].flatMap(
+      ([span]) =>
+        [...span.matchAll(TAGGED_VARIABLE)].map((match) => Number(match[1])),
+    ),
+  );
   const parsedPaths = new Map<
     number,
     { named: NamedPath | undefined; kind: PathKind }
   >();
-  const collect = (parsed: string, kind: PathKind) => {
+  const collect = (parsed: string, passageKind: PathKind) => {
     for (const match of parsed.matchAll(TAGGED_VARIABLE)) {
-      const lineStart = logicalLineStart(parsed, match.index);
+      const position = Number(match[1]);
+      const kind =
+        passageKind === "code" && executed.has(position)
+          ? "shell"
+          : passageKind;
+      // A shell reads a quote across lines, so it reads from the block start.
+      const start =
+        kind === "shell" ? 0 : logicalLineStart(parsed, match.index);
 
-      parsedPaths.set(Number(match[1]), {
+      parsedPaths.set(position, {
         kind,
         named: PATH_READERS[kind](
-          parsed.slice(lineStart, match.index).replaceAll(TAG, ""),
+          parsed.slice(start, match.index).replaceAll(TAG, ""),
           parsed.slice(match.index + match[0].length).replaceAll(TAG, ""),
         ),
       });
@@ -976,11 +1083,21 @@ export function manifestProblems(text: string): string[] {
           `sets version to ${JSON.stringify(manifest["version"])}. Remove it: fleet plugins leave version out, so each merge to main reaches users.`,
         ]
       : []),
-    ...COMPONENT_KEYS.filter((key) => key in manifest).map(
-      (key) =>
-        `sets ${key}. Remove it and keep ${key} in the default ${key}/ folder, the only one the fleet checks read.`,
-    ),
+    ...componentKeyProblems(manifest),
   ];
+}
+
+/**
+ * The component folders a manifest or marketplace entry sets, which move
+ * components out of the default folders the checks read.
+ */
+function componentKeyProblems(entry: unknown, subject = ""): string[] {
+  return isRecord(entry)
+    ? COMPONENT_KEYS.filter((key) => key in entry).map(
+        (key) =>
+          `sets ${key}${subject}. Remove it and keep ${key} in the default ${key}/ folder, the only one the fleet checks read.`,
+      )
+    : [];
 }
 
 /**
@@ -1009,11 +1126,11 @@ export function marketplaceProblems(text: string): string[] {
       return [];
     }
 
-    if (relative(".", source) === "") {
-      return [];
-    }
-
     const listed = typeof name === "string" ? name : `plugins[${index}]`;
+
+    if (relative(".", source) === "") {
+      return componentKeyProblems(plugin, ` for ${listed}`);
+    }
 
     return [
       `lists ${source} as the source of ${listed}. Fleet checks read the plugin at the repository root only, so move the plugin there or give it its own repository.`,

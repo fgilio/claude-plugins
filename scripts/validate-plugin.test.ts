@@ -603,12 +603,59 @@ describe("variablePaths", () => {
     ]);
   });
 
+  test("reads a shell block across lines, a heredoc body as prose", () => {
+    const markdown = [
+      "```bash",
+      'cat "first',
+      '${CLAUDE_PLUGIN_ROOT}/docs/user guide.md"',
+      'cat "${PRIMARY:-${SECONDARY:-${CLAUDE_PLUGIN_ROOT}/README.md}}"',
+      "cat <<'EOF'",
+      "It's in ${CLAUDE_PLUGIN_ROOT}/notes/body.md.",
+      "EOF",
+      "cat ${CLAUDE_PLUGIN_ROOT}/after.md 'x'",
+      'cat <<-"END" | sort',
+      "\tdon't",
+      "\tEND",
+      "cat ${CLAUDE_PLUGIN_ROOT}/later\\ file.md",
+      "```",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/docs/user guide.md", line: 3 },
+      { path: "/README.md", line: 4 },
+      { path: "/notes/body.md", line: 6 },
+      { path: "/after.md", line: 8 },
+      { path: "/later file.md", line: 12 },
+    ]);
+  });
+
+  test("reads a span Claude Code runs as a shell reads it", () => {
+    const markdown = [
+      "Run !`cat ${CLAUDE_PLUGIN_ROOT}/README.md,old` and `${CLAUDE_PLUGIN_ROOT}/a.md,b`.",
+      "",
+      "```!",
+      "cat ${CLAUDE_PLUGIN_ROOT}/notes,v2.md",
+      "```",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, kind }) => ({ path, kind })),
+    ).toEqual([
+      { path: "/README.md,old", kind: "shell" },
+      { path: "/a.md", kind: "code" },
+      { path: "/notes,v2.md", kind: "shell" },
+    ]);
+  });
+
   test("leaves a quoted or escaped glob in code literal, and a placeholder or variable open", () => {
     const markdown = [
       "```bash",
       'cat "${CLAUDE_PLUGIN_ROOT}/docs/file[1].md" ${CLAUDE_PLUGIN_ROOT}/docs/\\*.md',
       'ls ${CLAUDE_PLUGIN_ROOT}/docs/*.md "${CLAUDE_PLUGIN_ROOT}/skills/<name>/SKILL.md"',
       'bun "${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.ts" "${CLAUDE_PLUGIN_ROOT}/docs/\\$file.md"',
+      'cat ${CLAUDE_PLUGIN_ROOT}/reports/report-`date +%F`.md "${CLAUDE_PLUGIN_ROOT}/logs/`date`.log"',
       "```",
       "Any of ${CLAUDE_PLUGIN_ROOT}/docs/*.md, or [a list](${CLAUDE_PLUGIN_ROOT}/docs/list%5B1%5D.md).",
       "Write `${CLAUDE_PLUGIN_ROOT}/docs/file-<version>.json`.",
@@ -626,6 +673,8 @@ describe("variablePaths", () => {
       { path: "/skills/<name>/SKILL.md", knownPath: "/skills/" },
       { path: "/scripts/$NAME.ts", knownPath: "/scripts/" },
       { path: "/docs/$file.md", knownPath: "/docs/$file.md" },
+      { path: "/reports/report-", knownPath: "/reports/" },
+      { path: "/logs/`date`.log", knownPath: "/logs/" },
       { path: "/docs/*.md", knownPath: "/docs/" },
       { path: "/docs/list[1].md", knownPath: "/docs/list[1].md" },
       { path: "/docs/file-<version>.json", knownPath: "/docs/" },
@@ -937,7 +986,7 @@ describe("variablePathProblems", () => {
 });
 
 function marketplaceJson(
-  plugins: { name: string; source: unknown }[],
+  plugins: Record<string, unknown>[],
   metadata = {},
 ): string {
   return JSON.stringify({ name: "acme", metadata, plugins });
@@ -958,6 +1007,18 @@ describe("marketplaceProblems", () => {
         ]),
       ),
     ).toEqual([]);
+  });
+
+  test("flags a component folder on the plugin at the root", () => {
+    expect(
+      marketplaceProblems(
+        marketplaceJson([
+          { name: "root", source: "./", strict: false, skills: ["./extra/"] },
+        ]),
+      ),
+    ).toEqual([
+      "sets skills for root. Remove it and keep skills in the default skills/ folder, the only one the fleet checks read.",
+    ]);
   });
 
   test("flags a local plugin in another folder", () => {
