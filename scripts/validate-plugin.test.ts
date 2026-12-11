@@ -241,6 +241,7 @@ describe("brokenLinkTargets", () => {
         "[in](../../references/guide.md) [out](../../../shared/notes.md)",
         "[out](/../shared/notes.md) [out](../../../shared/gone.md)",
         "[variable](${CLAUDE_PLUGIN_ROOT}/references/gone.md)",
+        "[back in](../../../plugin/references/guide.md)",
       ].join("\n");
 
       expect(
@@ -253,6 +254,11 @@ describe("brokenLinkTargets", () => {
         { target: "../../../shared/notes.md", line: 1, problem: "outside" },
         { target: "/../shared/notes.md", line: 2, problem: "outside" },
         { target: "../../../shared/gone.md", line: 2, problem: "outside" },
+        {
+          target: "../../../plugin/references/guide.md",
+          line: 4,
+          problem: "outside",
+        },
       ]);
     } finally {
       await rm(repository, { recursive: true, force: true });
@@ -1421,6 +1427,8 @@ describe("hookCommandPaths", () => {
               String.raw`sudo -Eu root sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/bundled.sh'`,
               String.raw`env -uTRACE sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/attached.sh'`,
               String.raw`bash -c $'cat "$CLAUDE_PLUGIN_ROOT/scripts/READ\x4dE.md"'`,
+              String.raw`sh >$(printf /dev/null) -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/substituted.sh'`,
+              "sh >`printf /dev/null` -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/backticked.sh'",
             ].map(commandHook),
           },
         ],
@@ -1446,6 +1454,8 @@ describe("hookCommandPaths", () => {
       "/scripts/bundled.sh",
       "/scripts/attached.sh",
       "/scripts/README.md",
+      "/scripts/substituted.sh",
+      "/scripts/backticked.sh",
     ]);
   });
 
@@ -1484,6 +1494,7 @@ describe("hookCommandPaths", () => {
               'env -iu TRACE PATH="${CLAUDE_PLUGIN_ROOT}/bundled:/usr/bin" tool',
               'cat "${FILE:-"${ALT:-${CLAUDE_PLUGIN_ROOT}/notes}/README.md"}"',
               'cat "${A:-${B:-"${CLAUDE_PLUGIN_ROOT}/notes"}/guide.md}"',
+              'echo "Line one\nPATH=${CLAUDE_PLUGIN_ROOT}/notes/line.md"',
             ].map(commandHook),
           },
         ],
@@ -1495,6 +1506,7 @@ describe("hookCommandPaths", () => {
       "/bundled/",
       "/notes/README.md",
       "/notes/guide.md",
+      "/notes/line.md",
     ]);
   });
 
@@ -1605,6 +1617,54 @@ describe("hookCommandPaths", () => {
                 type: "command",
                 command: "env",
                 args: ["-S", "cat ${CLAUDE_PLUGIN_ROOT}/notes/report[1].md"],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-S",
+                  "PATH=${CLAUDE_PLUGIN_ROOT}/split-bin:/usr/bin tool",
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-S",
+                  "sh -c",
+                  "cat $CLAUDE_PLUGIN_ROOT/notes/after-split.md",
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-Ssh -c",
+                  "cat $CLAUDE_PLUGIN_ROOT/notes/after-attached.md",
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-S",
+                  "sh -c '' 'cat $CLAUDE_PLUGIN_ROOT/notes/not-a-script.md'",
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  '-Scat "${CLAUDE_PLUGIN_ROOT}/notes/my\\_config.json" ${CLAUDE_PLUGIN_ROOT}/notes/a.md\\_${CLAUDE_PLUGIN_ROOT}/notes/b.md \'${CLAUDE_PLUGIN_ROOT}/notes/single\\\'s.md\' "${CLAUDE_PLUGIN_ROOT}/notes/e\\f\\n\\r\\t\\v\\#\\$\\"\\\'\\\\\\q.md" ${CLAUDE_PLUGIN_ROOT}/notes/kept.md \\c ${CLAUDE_PLUGIN_ROOT}/notes/after-c.md',
+                ],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-S",
+                  "cat ${CLAUDE_PLUGIN_ROOT}/notes/before.md #${CLAUDE_PLUGIN_ROOT}/notes/comment.md",
+                ],
               },
               {
                 type: "command",
@@ -1777,6 +1837,40 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/report[1].md",
         knownPath: "/notes/report[1].md",
+        kind: "literal",
+      },
+      { path: "/split-bin/", knownPath: "/split-bin/", kind: "assignment" },
+      {
+        path: "/notes/after-split.md",
+        knownPath: "/notes/after-split.md",
+        kind: "shell",
+      },
+      {
+        path: "/notes/after-attached.md",
+        knownPath: "/notes/after-attached.md",
+        kind: "shell",
+      },
+      {
+        path: "/notes/my config.json",
+        knownPath: "/notes/my config.json",
+        kind: "literal",
+      },
+      { path: "/notes/a.md", knownPath: "/notes/a.md", kind: "literal" },
+      { path: "/notes/b.md", knownPath: "/notes/b.md", kind: "literal" },
+      {
+        path: "/notes/single's.md",
+        knownPath: "/notes/single's.md",
+        kind: "literal",
+      },
+      {
+        path: "/notes/e\f\n\r\t\u000b#$\"'\\\\q.md",
+        knownPath: "/notes/e\f\n\r\t\u000b#$\"'\\\\q.md",
+        kind: "literal",
+      },
+      { path: "/notes/kept.md", knownPath: "/notes/kept.md", kind: "literal" },
+      {
+        path: "/notes/before.md",
+        knownPath: "/notes/before.md",
         kind: "literal",
       },
       {
@@ -2119,6 +2213,7 @@ describe("variablePathProblems", () => {
             "List ${CLAUDE_PLUGIN_ROOT}/references/guide.md/. here.",
             "Read ${CLAUDE_PLUGIN_ROOT}/$subdir/../../README.md.",
             "See [a folder](${CLAUDE_PLUGIN_ROOT}/references/guide.md/.).",
+            "See [back in](${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md).",
           ].join("\n"),
         ),
       ).toEqual([
@@ -2169,6 +2264,12 @@ describe("variablePathProblems", () => {
           line: 11,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/., which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 12,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in.",
         },
       ]);
     } finally {

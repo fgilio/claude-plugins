@@ -478,11 +478,10 @@ export function brokenLinkTargets(
     }
 
     const file = decodeLinkPath(destination.split(/[?#]/)[0] ?? "");
-    const resolved = file.startsWith("/")
-      ? join(root, file)
-      : join(root, dirname(path), file);
+    const base = file.startsWith("/") ? root : join(root, dirname(path));
+    const resolved = join(base, file);
 
-    if (!isInside(root, resolved)) {
+    if (!staysInside(root, base, file)) {
       return "outside";
     }
 
@@ -663,7 +662,8 @@ const QUOTED_ASSIGNMENT = /(?<![^\s;&|(])(["'])([A-Za-z_]*PATH\+?=)/g;
  */
 function assignedList(textBefore: string): string | undefined {
   const joined = textBefore.replaceAll("\\\n", "");
-  const written = joined.slice(joined.lastIndexOf("\n") + 1);
+  const lineStart = joined.lastIndexOf("\n") + 1;
+  const written = joined.slice(lineStart);
   // Quote removal makes "PATH=a" read as PATH="a", for what reads arguments.
   const line = written.replace(QUOTED_ASSIGNMENT, "$2$1");
   const assignment = PATH_LIST.exec(line);
@@ -671,7 +671,8 @@ function assignedList(textBefore: string): string | undefined {
   // Inside a quote, as in NOTE="Set PATH=...", PATH= is text.
   if (
     !assignment ||
-    shellContextAt(line.slice(0, assignment.index)).openQuote !== ""
+    shellContextAt(joined.slice(0, lineStart + assignment.index)).openQuote !==
+      ""
   ) {
     return undefined;
   }
@@ -1071,7 +1072,7 @@ const COMMAND_PREFIX =
  * that ends a command.
  */
 const SHELL_TOKEN =
-  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:\$'(?:[^'\\]|\\[^])*'|[^\s'"\\;&|()`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|()`\n]/g;
+  /\d*(?:&>>?|[<>]&|>>|>\||<<[-<]?|<>|[<>])|(?:\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$'(?:[^'\\]|\\[^])*'|[^\s'"\\;&|()`<>]|\\[^]|'[^']*'|"(?:[^"\\]|\\[^])*")+|[;&|()`\n]/g;
 const COMMAND_END = /^[;&|()`\n]$/;
 const REDIRECTION = /^\d*[<>&]/;
 
@@ -2037,13 +2038,28 @@ function commandHookPassages(hook: unknown): Passage[] {
 
 /**
  * The strings of an exec-form command and its args, each with how to read
- * it. A command line env -S splits reads as a command of its own.
+ * it. The words env -S splits a command line into take its place among the
+ * args, with no shell, so a glob in them is part of the file name unless
+ * they hand a shell a script.
  */
 function execFormPassages(
   command: string,
   args: readonly unknown[],
 ): Passage[] {
-  const commandLine = splitCommandLine(command, args);
+  const { start, commandLine } = commandStart([command, ...args]);
+
+  if (typeof commandLine === "string") {
+    // The flag goes too when the command line is a word of its own.
+    const flagAt = start - 1;
+    const rest = args.slice(flagAt + (args[flagAt] === commandLine ? 1 : 2));
+
+    return execFormPassages(command, [
+      ...args.slice(0, flagAt),
+      ...splitStringWords(withoutSplitFlag(commandLine)),
+      ...rest,
+    ]);
+  }
+
   const script = execFormScript(command, args);
   const assignments = execFormAssignments(command, args);
   const powerShellScript = powerShellScriptArgs(command, args);
@@ -2058,10 +2074,6 @@ function execFormPassages(
       return [{ text, kind: "literal" }];
     }
 
-    if (text === commandLine) {
-      return splitStringPassages(text);
-    }
-
     if (text === script) {
       return [{ text, kind: "shell" }];
     }
@@ -2070,20 +2082,70 @@ function execFormPassages(
   });
 }
 
-/** A word of a command line env -S splits, with its quotes. */
-const SPLIT_STRING_WORD = /(?:'[^']*'?|"(?:[^"\\]|\\[^])*"?|\\[^]|[^\s'"\\])+/g;
+/** The escapes env -S decodes outside single quotes. */
+const SPLIT_STRING_ESCAPES = new Map([
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+  ["#", "#"],
+  ["$", "$"],
+  ['"', '"'],
+  ["'", "'"],
+  ["\\", "\\"],
+]);
 
 /**
- * A command line env -S splits, read as the exec-form command its words
- * make. env expands no glob, so a path keeps its glob characters unless
- * the words hand a shell a script.
+ * The words env -S splits a command line into, as GNU and BSD env split
+ * it: quotes group a word, a backslash escapes, \_ is a space inside double
+ * quotes and breaks the word outside them, \c ends the line, and a word
+ * that starts with # starts a comment.
  */
-function splitStringPassages(text: string): Passage[] {
-  const [command = "", ...args] = [
-    ...withoutSplitFlag(text).matchAll(SPLIT_STRING_WORD),
-  ].map(([word]) => withQuotesRemoved(word));
+function splitStringWords(text: string): string[] {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote = "";
 
-  return execFormPassages(command, args);
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
+    const next = text.charAt(index + 1);
+    const escapesInQuote = char === "\\" && (next === "\\" || next === "'");
+
+    if (quote === "'" && (char === "'" || escapesInQuote)) {
+      quote = escapesInQuote ? quote : "";
+      word = escapesInQuote ? `${word ?? ""}${next}` : word;
+      index += escapesInQuote ? 1 : 0;
+    } else if (quote === "'") {
+      word = `${word ?? ""}${char}`;
+    } else if (char === "\\" && next === "c") {
+      break;
+    } else if (char === "\\" && next === "_" && quote === "") {
+      words.push(...(word === undefined ? [] : [word]));
+      word = undefined;
+      index++;
+    } else if (char === "\\") {
+      const escaped = next === "_" ? " " : SPLIT_STRING_ESCAPES.get(next);
+
+      word = `${word ?? ""}${escaped ?? `\\${next}`}`;
+      index++;
+    } else if (quote === '"') {
+      quote = char === '"' ? "" : quote;
+      word = char === '"' ? word : `${word ?? ""}${char}`;
+    } else if (/\s/.test(char)) {
+      words.push(...(word === undefined ? [] : [word]));
+      word = undefined;
+    } else if (char === "#" && word === undefined) {
+      break;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      word ??= "";
+    } else {
+      word = `${word ?? ""}${char}`;
+    }
+  }
+
+  return [...words, ...(word === undefined ? [] : [word])];
 }
 
 /**
@@ -2333,11 +2395,19 @@ function frontmatterPassages(
   return isRecord(fields)
     ? Object.entries(fields).flatMap(([field, value]) =>
         yamlStrings(value, field, fields).flatMap(({ text, key, holder }) => {
-          if (field === "hooks" && isSplitString(key, holder, text)) {
-            return splitStringPassages(text);
+          const hook =
+            field === "hooks" && (key === "command" || key === "args")
+              ? execFormHook(holder)
+              : undefined;
+
+          // An exec-form hook reads as a whole, once, from its command.
+          if (hook !== undefined) {
+            return key === "command"
+              ? execFormPassages(hook.command, hook.args)
+              : [];
           }
 
-          const kind = frontmatterKind(field, key, holder, text);
+          const kind = frontmatterKind(field, key, holder);
 
           return kind === undefined ? [] : [{ text, kind }];
         }),
@@ -2348,60 +2418,41 @@ function frontmatterPassages(
       }));
 }
 
-/** Whether a hook's arg is the command line env -S splits. */
-function isSplitString(key: string, holder: unknown, text: string): boolean {
-  const command = isRecord(holder) ? holder["command"] : undefined;
-  const args = isRecord(holder) ? holder["args"] : undefined;
+/** The command and args of an exec-form hook, which runs with no shell. */
+function execFormHook(
+  hook: unknown,
+): { command: string; args: unknown[] } | undefined {
+  const command = isRecord(hook) ? hook["command"] : undefined;
+  const args: unknown = isRecord(hook) ? hook["args"] : undefined;
 
-  return (
-    key === "args" &&
-    typeof command === "string" &&
-    Array.isArray(args) &&
-    splitCommandLine(command, args) === text
-  );
-}
-
-/** The command line env -S splits from an exec-form command's args, if any. */
-function splitCommandLine(command: string, args: readonly unknown[]): unknown {
-  return commandStart([command, ...args]).commandLine;
+  return typeof command === "string" && Array.isArray(args)
+    ? { command, args }
+    : undefined;
 }
 
 function frontmatterKind(
   field: string,
   key: string,
   holder: unknown,
-  text: string,
 ): PathKind | undefined {
   if (field === "allowed-tools") {
     return "code";
   }
 
-  if (field !== "hooks" || (key !== "command" && key !== "args")) {
-    return "text";
-  }
-
-  const command = isRecord(holder) ? holder["command"] : undefined;
-  const args = isRecord(holder) ? holder["args"] : undefined;
-
-  if (typeof command === "string" && Array.isArray(args)) {
-    if (key === "args" && powerShellScriptArgs(command, args).has(text)) {
-      return undefined;
-    }
-
-    if (key === "args" && text === execFormScript(command, args)) {
-      return "shell";
-    }
-
-    return key === "args" && execFormAssignments(command, args).has(text)
-      ? "assignment"
-      : "literal";
-  }
-
-  if (key !== "command") {
+  if (field !== "hooks" || key !== "command") {
     return "text";
   }
 
   return isPowerShellHook(holder) ? undefined : "hook";
+}
+
+/**
+ * Whether each folder a path walks through from the folder stays inside the
+ * root. The plugin root takes another name once installed, so a path that
+ * leaves it and comes back no longer finds its way.
+ */
+function staysInside(root: string, folder: string, path: string): boolean {
+  return pathSteps(folder, path).every((step) => isInside(root, step));
 }
 
 /**
@@ -2469,7 +2520,10 @@ function namedPathProblems(
         { path, line, message: `names \${${variable}}${named}, ${message}` },
       ];
 
-      if (!steps.every((step) => isInside(root, step))) {
+      if (
+        !steps.every((step) => isInside(root, step)) ||
+        (kind === "link" && !staysInside(root, folder, named))
+      ) {
         return problem(VARIABLE_MESSAGES.outside);
       }
 
