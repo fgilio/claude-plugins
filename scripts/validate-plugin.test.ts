@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { rm, symlink } from "node:fs/promises";
+import { mkdir, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import { captureOutput, gitRepo } from "./test-support";
@@ -7,6 +7,7 @@ import {
   annotation,
   brokenLinkTargets,
   frontmatterProblems,
+  hookCommandPaths,
   hookPathProblems,
   hooksProblems,
   symbolicLinkProblems,
@@ -205,8 +206,8 @@ describe("brokenLinkTargets", () => {
       const markdown = [
         "[ok](guide.md) [ok](../README.md#usage) [ok](/README.md)",
         "[ok](my%20file.md) [ok](#local) [ok](https://example.com/x.md)",
-        "[ok](mailto:books@example.com) ![ok](guide.md)",
-        "[missing](gone.md) ![missing](/img/logo.png)",
+        "[ok](mailto:books@example.com) ![ok](guide.md) [ok](guide&#46;md) [ok](guide\\.md)",
+        "[missing](gone.md) ![missing](/img/logo.png) [missing](gone&#46;md)",
         "",
         "`[not a link](gone.md)`",
         "",
@@ -220,6 +221,7 @@ describe("brokenLinkTargets", () => {
       ).toEqual([
         { target: "gone.md", line: 4, problem: "missing" },
         { target: "/img/logo.png", line: 4, problem: "missing" },
+        { target: "gone&#46;md", line: 4, problem: "missing" },
       ]);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -653,6 +655,11 @@ describe("variablePaths", () => {
       "  EOF",
       "It's ${CLAUDE_PLUGIN_ROOT}/notes/still.md.",
       "EOF",
+      'bash -c "cat \\"${CLAUDE_PLUGIN_ROOT}/notes/nested.md\\""',
+      "# A comment ends at its line, a backslash included \\",
+      "cat ${CLAUDE_PLUGIN_ROOT}/notes/after-comment.md,old",
+      "echo joined \\",
+      "# so this is a comment: ${CLAUDE_PLUGIN_ROOT}/notes/joined.md,old",
       "```",
       "```console",
       "$ echo 'start'",
@@ -679,7 +686,10 @@ describe("variablePaths", () => {
       { path: "/uname.md", line: 23 },
       { path: "/fleet/hash.md", line: 24 },
       { path: "/notes/still.md", line: 27 },
-      { path: "/scripts/run.sh", line: 33 },
+      { path: "/notes/nested.md", line: 29 },
+      { path: "/notes/after-comment.md,old", line: 31 },
+      { path: "/notes/joined.md", line: 33 },
+      { path: "/scripts/run.sh", line: 38 },
     ]);
   });
 
@@ -763,16 +773,76 @@ describe("variablePaths", () => {
     ]);
   });
 
-  test("reads each YAML object once, however many aliases name it, a cycle included", () => {
-    const markdown = [
+  test("reads a YAML value once under each key that names it, a cycle included", () => {
+    const repeated = [
       "---",
       'paths: &paths ["Bash(\\"${CLAUDE_PLUGIN_ROOT}/a.md\\")"]',
       "again: [*paths, *paths]",
       "loop: &loop [*loop, *paths]",
       "---",
     ].join("\n");
+    const aliased = [
+      "---",
+      'description: &command "${CLAUDE_PLUGIN_ROOT}/README.md,old"',
+      "hooks:",
+      '  notes: &list ["${CLAUDE_PLUGIN_ROOT}/docs/a.md,old"]',
+      "  PreToolUse:",
+      "    - hooks:",
+      "        - type: command",
+      "          command: *command",
+      "        - type: command",
+      "          command: *list",
+      "---",
+    ].join("\n");
 
-    expect(variablePaths(markdown).map(({ path }) => path)).toEqual(["/a.md"]);
+    expect(variablePaths(repeated).map(({ path }) => path)).toEqual(["/a.md"]);
+    expect(
+      variablePaths(aliased).map(({ path, line, kind }) => ({
+        path,
+        line,
+        kind,
+      })),
+    ).toEqual([
+      { path: "/README.md", line: 2, kind: "text" },
+      { path: "/README.md,old", line: 2, kind: "shell" },
+      { path: "/docs/a.md", line: 4, kind: "text" },
+      { path: "/docs/a.md,old", line: 4, kind: "shell" },
+    ]);
+  });
+
+  test("finds a variable YAML spells with hex escapes, and leaves one YAML keeps as written", () => {
+    const markdown = [
+      "---",
+      "allowed-tools:",
+      '  - "Bash(\\x24{CLAUDE_PLUGIN_ROOT}/scripts/hex.sh *)"',
+      '  - "Bash(\\u0024\\u007BCLAUDE_PLUGIN_ROOT}/scripts/unicode.sh *)"',
+      "  - Bash(\\x24{CLAUDE_PLUGIN_ROOT}/scripts/plain.sh *)",
+      "  - 'Bash(\\x24{CLAUDE_PLUGIN_ROOT}/scripts/single.sh *)'",
+      "---",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/scripts/hex.sh", line: 3 },
+      { path: "/scripts/unicode.sh", line: 4 },
+    ]);
+  });
+
+  test("decodes the escapes and entity references in a link destination", () => {
+    const markdown = [
+      "[a](${CLAUDE_PLUGIN_ROOT}/README&#46;md) [b](${CLAUDE_PLUGIN_ROOT}/docs/a\\_b.md)",
+      "",
+      "[unused]: ${CLAUDE_PLUGIN_ROOT}/unused&#x2E;md",
+    ].join("\n");
+
+    expect(
+      variablePaths(markdown).map(({ path, line }) => ({ path, line })),
+    ).toEqual([
+      { path: "/README.md", line: 1 },
+      { path: "/docs/a_b.md", line: 1 },
+      { path: "/unused.md", line: 3 },
+    ]);
   });
 });
 
@@ -799,6 +869,23 @@ describe("installedPlugin", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  test("skips a tracked file since replaced by a folder", async () => {
+    const root = await gitRepo({ "README.md": "", docs: "" });
+
+    Bun.spawnSync(["git", "add", "."], { cwd: root });
+    await rm(join(root, "docs"));
+    await mkdir(join(root, "docs"));
+
+    try {
+      const { files, folders } = installedPlugin(root);
+
+      expect([...files]).toEqual(["README.md"]);
+      expect([...folders]).toEqual([""]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("skips a tracked file under a folder since replaced by a file", async () => {
     const root = await gitRepo({ "notes/draft.md": "" });
 
@@ -875,6 +962,35 @@ describe("hookPathProblems", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("hookCommandPaths", () => {
+  test("strips only tabs before a <<- delimiter, as the shell does", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              commandHook(
+                [
+                  "cat <<-EOF",
+                  "    EOF",
+                  "It's in ${CLAUDE_PLUGIN_ROOT}/README.md.",
+                  "\tEOF",
+                  "cat ${CLAUDE_PLUGIN_ROOT}/after.md",
+                ].join("\n"),
+              ),
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/README.md",
+      "/after.md",
+    ]);
   });
 });
 

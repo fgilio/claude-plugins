@@ -47,6 +47,8 @@ export interface InstalledPlugin {
 interface Passage {
   text: string;
   kind: PathKind;
+  /** Whether the Markdown parser turned each tab into 4 spaces. */
+  tabsExpanded?: boolean;
 }
 
 /** Why the installed plugin lacks a path inside its root. */
@@ -245,6 +247,24 @@ export function linkTargets(
   return targets.map((target, index) => ({ target, line: lines[index] }));
 }
 
+/** A backslash escape or an entity reference, as CommonMark reads them. */
+const MARKDOWN_ESCAPE =
+  /\\([!-/:-@[-`{-~])|&(?:#\d{1,7}|#x[\da-f]{1,6}|[a-z][a-z\d]{1,31});/gi;
+
+/**
+ * A link destination as a Markdown parser decodes it. Bun.markdown reports
+ * the destination as written, so its backslash escapes and entity
+ * references still stand.
+ */
+function decodedDestination(destination: string): string {
+  return destination.replaceAll(
+    MARKDOWN_ESCAPE,
+    (escape, punctuation: string | undefined) =>
+      punctuation ??
+      Bun.markdown.render(escape, { paragraph: (children) => children }),
+  );
+}
+
 /**
  * Decodes percent escapes in a link path. A malformed escape such as "50%"
  * keeps the path as written, which then resolves or reads as missing.
@@ -317,8 +337,9 @@ export function installedPlugin(root: string): InstalledPlugin {
     // lstat keeps a link to nothing, which symbolicLinkProblems reports.
     const entry = entryAt(join(root, file));
 
-    // git lists a nested repository as its folder, and never commits it.
-    if (file.endsWith("/") || entry === undefined) {
+    // git lists a nested repository or submodule as its folder, and a
+    // tracked file since replaced by one. None ships as a file.
+    if (file.endsWith("/") || entry === undefined || entry.isDirectory()) {
       continue;
     }
 
@@ -416,19 +437,20 @@ export function brokenLinkTargets(
 ): BrokenLink[] {
   const { root } = plugin;
   const problemOf = (target: string): PathProblem | undefined => {
-    const variable = LEADING_VARIABLE.exec(target)?.[1];
+    const destination = decodedDestination(target);
+    const variable = LEADING_VARIABLE.exec(destination)?.[1];
 
     if (
-      target === "" ||
-      /^[a-z][a-z0-9+.-]*:/i.test(target) ||
-      target.startsWith("#") ||
-      target.startsWith("//") ||
+      destination === "" ||
+      /^[a-z][a-z0-9+.-]*:/i.test(destination) ||
+      destination.startsWith("#") ||
+      destination.startsWith("//") ||
       (isPathVariable(variable) && substitutes(path, variable))
     ) {
       return undefined;
     }
 
-    const file = decodeLinkPath(target.split(/[?#]/)[0] ?? "");
+    const file = decodeLinkPath(destination.split(/[?#]/)[0] ?? "");
     const resolved = file.startsWith("/")
       ? join(root, file)
       : join(root, dirname(path), file);
@@ -536,7 +558,7 @@ function pathInDestination(
     return undefined;
   }
 
-  const path = decodeLinkPath(after.split(/[?#]/)[0] ?? "");
+  const path = decodeLinkPath(decodedDestination(after).split(/[?#]/)[0] ?? "");
 
   return path.startsWith("/") ? { path, knownPath: path } : undefined;
 }
@@ -571,6 +593,20 @@ function isEscaped(text: string, index: number): boolean {
   return backslashes % 2 === 1;
 }
 
+/**
+ * Whether a "#" at an index starts a comment: it follows a separator, or
+ * starts the text, once each backslash and line break is taken out.
+ */
+function startsComment(text: string, index: number): boolean {
+  let before = index - 1;
+
+  while (text.charAt(before) === "\n" && isEscaped(text, before)) {
+    before -= 2;
+  }
+
+  return /^[\s;&|()]?$/.test(text.charAt(before)) && !isEscaped(text, before);
+}
+
 /** Whether a sticky pattern matches the text at an index. */
 function startsAt(pattern: RegExp, text: string, index: number): boolean {
   pattern.lastIndex = index;
@@ -589,7 +625,10 @@ function heredocBodiesEnd(
   text: string,
   start: number,
   heredocs: { delimiter: string; stripsIndent: boolean }[],
+  tabsExpanded: boolean,
 ): number {
+  // <<- strips leading tabs, which the Markdown parser turns into 4 spaces.
+  const indent = tabsExpanded ? /^(?:\t| {4})+/ : /^\t+/;
   let lineStart = start;
 
   for (const { delimiter, stripsIndent } of heredocs) {
@@ -604,11 +643,7 @@ function heredocBodiesEnd(
 
       lineStart = lineEnd + 1;
 
-      // The Markdown parser turns a leading tab into 4 spaces, so <<- strips
-      // either.
-      if (
-        (stripsIndent ? line.replace(/^(?:\t| {4})+/, "") : line) === delimiter
-      ) {
+      if ((stripsIndent ? line.replace(indent, "") : line) === delimiter) {
         break;
       }
     }
@@ -621,7 +656,7 @@ function heredocBodiesEnd(
  * Reads shell text to its end. A command substitution, $( ) or ` `, reads
  * in a quote context of its own, even inside double quotes.
  */
-function shellContextAt(text: string): ShellContext {
+function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
   const prose = { quote: "", openQuote: "", isProse: true, closers: [] };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
@@ -667,7 +702,12 @@ function shellContextAt(text: string): ShellContext {
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
     } else if (char === "\n" && heredocs.length > 0) {
-      const bodiesEnd = heredocBodiesEnd(text, index + 1, heredocs.splice(0));
+      const bodiesEnd = heredocBodiesEnd(
+        text,
+        index + 1,
+        heredocs.splice(0),
+        tabsExpanded,
+      );
 
       if (bodiesEnd === -1) {
         return prose;
@@ -704,8 +744,7 @@ function shellContextAt(text: string): ShellContext {
     } else if (
       char === "#" &&
       opened?.closer !== "}" &&
-      /^[\s;&|()]?$/.test(text.charAt(index - 1)) &&
-      !isEscaped(text, index - 1)
+      startsComment(text, index)
     ) {
       const lineEnd = text.indexOf("\n", index);
 
@@ -859,8 +898,11 @@ function pathInCode(
   textBefore: string,
   after: string,
   kind: "code" | "shell",
+  tabsExpanded: boolean,
 ): NamedPath | undefined {
-  const context = shellContextAt(textBefore.replaceAll("\\\n", ""));
+  // The scanner reads a backslash and line break as an escape, so a comment
+  // still ends at its line.
+  const context = shellContextAt(textBefore, tabsExpanded);
   const previous = textBefore.slice(-1);
 
   if (context.isProse) {
@@ -882,6 +924,23 @@ function pathInCode(
   // In a shell block, a backtick opens a command substitution unless it
   // closes the one the path sits in.
   const backtickOpens = kind === "shell" && context.closers.at(-1) !== "`";
+
+  // In "...", an escaped quote opens a quote of a nested command, as in
+  // bash -c "cat \"<path>\"", so the outer quoting comes off first.
+  if (
+    context.openQuote === '"' &&
+    previous === '"' &&
+    isEscaped(textBefore, textBefore.length - 1)
+  ) {
+    const nested = /^(?:[^"\\]|\\.)*/.exec(joined)?.[0] ?? "";
+    const word = shellWord(
+      `"${nested.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1")}`,
+      kind,
+      backtickOpens,
+    );
+
+    return word.path.startsWith("/") ? word : undefined;
+  }
   const quoted =
     quote === ""
       ? undefined
@@ -898,11 +957,17 @@ function pathInCode(
 /** Each reader takes the text before a variable and the text after it. */
 const PATH_READERS: Record<
   PathKind,
-  (textBefore: string, after: string) => NamedPath | undefined
+  (
+    textBefore: string,
+    after: string,
+    tabsExpanded: boolean,
+  ) => NamedPath | undefined
 > = {
   text: pathInText,
-  code: (textBefore, after) => pathInCode(textBefore, after, "code"),
-  shell: (textBefore, after) => pathInCode(textBefore, after, "shell"),
+  code: (textBefore, after, tabsExpanded) =>
+    pathInCode(textBefore, after, "code", tabsExpanded),
+  shell: (textBefore, after, tabsExpanded) =>
+    pathInCode(textBefore, after, "shell", tabsExpanded),
   link: pathInDestination,
 };
 
@@ -914,17 +979,25 @@ const PATH_READERS: Record<
 function yamlStrings(
   value: unknown,
   key: string,
-  seen = new Set<object>(),
+  seen = new Map<object, Set<string>>(),
 ): { text: string; key: string }[] {
   if (typeof value === "string") {
     return [{ text: value, key }];
   }
 
-  if (typeof value !== "object" || value === null || seen.has(value)) {
+  if (typeof value !== "object" || value === null) {
     return [];
   }
 
-  seen.add(value);
+  // A YAML alias repeats a value, so each is read once under each key, and
+  // a value that holds itself ends.
+  const keys = seen.get(value) ?? new Set<string>();
+
+  if (keys.has(key)) {
+    return [];
+  }
+
+  seen.set(value, keys.add(key));
 
   const entries: [string, unknown][] = Array.isArray(value)
     ? value.map((item: unknown) => [key, item])
@@ -942,8 +1015,8 @@ const onItsOwnLines = (children: string) => `\n${children}\n`;
 function parsedText(markdown: string): { text: string; chunks: Passage[] } {
   const chunks: Passage[] = [];
   const titles: string[] = [];
-  const setAside = (text: string, kind: PathKind) => {
-    chunks.push({ text, kind });
+  const setAside = (text: string, kind: PathKind, tabsExpanded = false) => {
+    chunks.push({ text, kind, tabsExpanded });
     return "\n";
   };
 
@@ -959,7 +1032,9 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
       if (TRANSCRIPT_LANGUAGE.test(language)) {
         children
           .split(/(?<!\\)\n/)
-          .forEach((line) => chunks.push({ text: line, kind: "shell" }));
+          .forEach((line) =>
+            chunks.push({ text: line, kind: "shell", tabsExpanded: true }),
+          );
 
         return "\n";
       }
@@ -967,6 +1042,7 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
       return setAside(
         children,
         SCRIPT_LANGUAGE.test(language) ? "shell" : "code",
+        true,
       );
     },
     codespan: (children) => setAside(children, "code"),
@@ -1007,18 +1083,6 @@ function logicalLineStart(text: string, index: number): number {
 }
 
 /**
- * Collects each ${CLAUDE_PLUGIN_ROOT} and ${CLAUDE_SKILL_DIR} path, with
- * its line. Claude Code substitutes the variables anywhere in the file,
- * code included, so every one counts.
- *
- * The path is read as a Markdown parser reads the text around it, so
- * emphasis, escapes and code span backticks never join it. Code reads as
- * a shell reads it, and frontmatter values as YAML decodes them. Each
- * variable is tagged with its index first, which maps what the parsers
- * report back to the source. Text they drop (an unused link definition,
- * frontmatter that does not parse) is read as written.
- */
-/**
  * A link reference definition up to its destination, which can start on
  * the next line.
  */
@@ -1029,10 +1093,7 @@ const REFERENCE_DEFINITION =
  * The path a variable the parser drops names, such as one in a link
  * definition no link uses, read from the raw lines up to it.
  */
-function unparsedPath(
-  linesBefore: string,
-  after: string,
-): { named: NamedPath | undefined; kind: PathKind } {
+function unparsedPath(linesBefore: string, after: string): Reading {
   const destinationStart = linesBefore.search(/\S*$/);
 
   if (!REFERENCE_DEFINITION.test(linesBefore.slice(0, destinationStart))) {
@@ -1055,8 +1116,17 @@ function unparsedPath(
   };
 }
 
-/** A path each variable occurrence names, by its index, and how it read. */
-type ReadPaths = Map<number, { named: NamedPath | undefined; kind: PathKind }>;
+/** The path a variable occurrence names, and how it read. */
+interface Reading {
+  named: NamedPath | undefined;
+  kind: PathKind;
+}
+
+/**
+ * The readings of each variable occurrence, by its index. A YAML alias puts
+ * one occurrence in more than one field.
+ */
+type ReadPaths = Map<number, Reading[]>;
 
 /** Marks each variable with its index, so a parsed passage maps back to it. */
 function withTags(source: string, occurrences: RegExpExecArray[]): string {
@@ -1077,7 +1147,7 @@ function passagePaths(
 ): ReadPaths {
   const paths: ReadPaths = new Map();
 
-  for (const { text, kind: passageKind } of passages) {
+  for (const { text, kind: passageKind, tabsExpanded = false } of passages) {
     for (const match of text.matchAll(TAGGED_VARIABLE)) {
       const position = Number(match[1]);
       const kind =
@@ -1087,13 +1157,17 @@ function passagePaths(
       // A shell reads a quote across lines, so it reads from the block start.
       const start = kind === "shell" ? 0 : logicalLineStart(text, match.index);
 
-      paths.set(position, {
-        kind,
-        named: PATH_READERS[kind](
-          text.slice(start, match.index).replaceAll(TAG, ""),
-          text.slice(match.index + match[0].length).replaceAll(TAG, ""),
-        ),
-      });
+      paths.set(position, [
+        ...(paths.get(position) ?? []),
+        {
+          kind,
+          named: PATH_READERS[kind](
+            text.slice(start, match.index).replaceAll(TAG, ""),
+            text.slice(match.index + match[0].length).replaceAll(TAG, ""),
+            tabsExpanded,
+          ),
+        },
+      ]);
     }
   }
 
@@ -1104,39 +1178,49 @@ function passagePaths(
 function namedVariablePaths(
   source: string,
   occurrences: RegExpExecArray[],
-  read: (
-    occurrence: RegExpExecArray,
-    position: number,
-  ) => { named: NamedPath | undefined; kind: PathKind } | undefined,
+  read: (occurrence: RegExpExecArray, position: number) => Reading[],
 ): VariablePath[] {
   return occurrences.flatMap((occurrence, position) => {
     const variable = occurrence[1];
-    const { named, kind } = read(occurrence, position) ?? {
-      named: undefined,
-      kind: "text",
-    };
 
-    return named === undefined || !isPathVariable(variable)
-      ? []
-      : [
-          {
-            variable,
-            ...named,
-            line: lineAt(source, occurrence.index),
-            kind,
-          },
-        ];
+    if (!isPathVariable(variable)) {
+      return [];
+    }
+
+    const line = lineAt(source, occurrence.index);
+    const distinct = new Map<string, VariablePath>();
+
+    for (const { named, kind } of read(occurrence, position)) {
+      if (named !== undefined && !distinct.has(named.path)) {
+        distinct.set(named.path, { variable, ...named, line, kind });
+      }
+    }
+
+    return [...distinct.values()];
   });
 }
 
+/**
+ * Collects each ${CLAUDE_PLUGIN_ROOT} and ${CLAUDE_SKILL_DIR} path, with
+ * its line. Claude Code substitutes the variables anywhere in the file,
+ * code included, so every one counts.
+ *
+ * The path is read as a Markdown parser reads the text around it, so
+ * emphasis, escapes and code span backticks never join it. Code reads as
+ * a shell reads it, and frontmatter values as YAML decodes them. Each
+ * variable is tagged with its index first, which maps what the parsers
+ * report back to the source. Text they drop (an unused link definition,
+ * frontmatter that does not parse) is read as written.
+ */
 export function variablePaths(markdown: string): VariablePath[] {
-  const occurrences = [...markdown.matchAll(PATH_VARIABLE)];
+  const source = withFrontmatterEscapesSpelledOut(markdown);
+  const occurrences = [...source.matchAll(PATH_VARIABLE)];
 
   if (occurrences.length === 0) {
     return [];
   }
 
-  const tagged = withTags(markdown, occurrences);
+  const tagged = withTags(source, occurrences);
   const body = tagged.replace(FRONTMATTER, "");
   const { text, chunks } = parsedText(body);
   const executed = new Set(
@@ -1150,28 +1234,74 @@ export function variablePaths(markdown: string): VariablePath[] {
     [{ text, kind: "text" }, ...chunks, ...(frontmatter ?? [])],
     executed,
   );
-  const frontmatterEnd = FRONTMATTER.exec(markdown)?.[0].length ?? 0;
+  const frontmatterEnd = FRONTMATTER.exec(source)?.[0].length ?? 0;
 
-  return namedVariablePaths(markdown, occurrences, (occurrence, position) => {
+  return namedVariablePaths(source, occurrences, (occurrence, position) => {
     // YAML drops a comment, so a variable in one names nothing.
     if (frontmatter !== undefined && occurrence.index < frontmatterEnd) {
-      return paths.get(position);
+      return paths.get(position) ?? [];
     }
 
     return (
-      paths.get(position) ??
-      unparsedPath(
-        markdown.slice(
-          markdown.lastIndexOf(
-            "\n",
-            markdown.lastIndexOf("\n", occurrence.index) - 1,
-          ) + 1,
-          occurrence.index,
+      paths.get(position) ?? [
+        unparsedPath(
+          source.slice(
+            source.lastIndexOf(
+              "\n",
+              source.lastIndexOf("\n", occurrence.index) - 1,
+            ) + 1,
+            occurrence.index,
+          ),
+          source.slice(occurrence.index + occurrence[0].length),
         ),
-        markdown.slice(occurrence.index + occurrence[0].length),
-      )
+      ]
     );
   });
+}
+
+/** A YAML hex escape of a printable ASCII character. */
+const YAML_HEX_ESCAPE = /\\(?:x|u00|U000000)([2-7][\da-f])/gi;
+
+/** What YAML text decodes to, or undefined when it does not parse. */
+function yamlMeaning(yaml: string): { value: unknown } | undefined {
+  try {
+    return { value: Bun.YAML.parse(yaml) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Markdown whose frontmatter has each hex escape of a printable ASCII
+ * character written out where YAML decodes it, so a variable spelled
+ * \x24{...} is found where it sits. An escape stays where writing it out
+ * changes what the YAML means, as in a plain scalar, which YAML reads as
+ * written. Each line keeps its number.
+ */
+function withFrontmatterEscapesSpelledOut(markdown: string): string {
+  const frontmatter = FRONTMATTER.exec(markdown);
+  const yaml = frontmatter?.[1];
+  const meaning = yaml === undefined ? undefined : yamlMeaning(yaml);
+
+  if (yaml === undefined || meaning === undefined) {
+    return markdown;
+  }
+
+  const spelled = [...yaml.matchAll(YAML_HEX_ESCAPE)].reduceRight(
+    (text, { index, 0: escape, 1: hex = "" }) => {
+      const written = `${text.slice(0, index)}${String.fromCodePoint(Number.parseInt(hex, 16))}${text.slice(index + escape.length)}`;
+      const writtenMeaning = yamlMeaning(written);
+
+      return writtenMeaning !== undefined &&
+        Bun.deepEquals(writtenMeaning.value, meaning.value)
+        ? written
+        : text;
+    },
+    yaml,
+  );
+  const start = markdown.indexOf("\n") + 1;
+
+  return `${markdown.slice(0, start)}${spelled}${markdown.slice(start + yaml.length)}`;
 }
 
 /**
@@ -1179,7 +1309,7 @@ export function variablePaths(markdown: string): VariablePath[] {
  * out, so a variable spelled \u0024{...} is found where it sits. The JSON
  * means the same, and each line keeps its number.
  */
-function withAsciiSpelledOut(json: string): string {
+function withJsonEscapesSpelledOut(json: string): string {
   return json.replaceAll(
     /(?<!\\)((?:\\\\)*)\\u00([2-7][\da-f])/gi,
     (escape, backslashes: string, hex: string) => {
@@ -1195,7 +1325,7 @@ function withAsciiSpelledOut(json: string): string {
  * read as a shell reads each command.
  */
 export function hookCommandPaths(json: string): VariablePath[] {
-  const source = withAsciiSpelledOut(json);
+  const source = withJsonEscapesSpelledOut(json);
   const occurrences = [...source.matchAll(PATH_VARIABLE)];
   let hooksFile: unknown;
 
@@ -1223,8 +1353,10 @@ export function hookCommandPaths(json: string): VariablePath[] {
     );
   const paths = passagePaths(commands);
 
-  return namedVariablePaths(source, occurrences, (_occurrence, position) =>
-    paths.get(position),
+  return namedVariablePaths(
+    source,
+    occurrences,
+    (_occurrence, position) => paths.get(position) ?? [],
   );
 }
 
