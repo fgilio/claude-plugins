@@ -646,6 +646,12 @@ describe("variablePaths", () => {
       ")",
       'cat ${REPORT:-${CLAUDE_PLUGIN_ROOT}/"report-{draft}.md"}',
       "true;# See ${CLAUDE_PLUGIN_ROOT}/notes/semi.md.",
+      'x="$(case "$1" in a) cat ${CLAUDE_PLUGIN_ROOT}/case.md;; esac)"',
+      "```",
+      "```console",
+      "$ echo 'start'",
+      "It's ready",
+      "$ wc -l ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh && echo 'done'",
       "```",
     ].join("\n");
 
@@ -663,6 +669,8 @@ describe("variablePaths", () => {
       { path: "/notes/in.md", line: 18 },
       { path: "/report-{draft}.md", line: 20 },
       { path: "/notes/semi.md", line: 21 },
+      { path: "/case.md", line: 22 },
+      { path: "/scripts/run.sh", line: 27 },
     ]);
   });
 
@@ -822,6 +830,7 @@ describe("hookPathProblems", () => {
                 commandHook("${CLAUDE_PLUGIN_ROOT}/scripts/ignored.local.sh"),
                 commandHook("${CLAUDE_SKILL_DIR}/x.sh"),
                 commandHook("${CLAUDE_PLUGIN_ROOT}/scripts/check\\ me.sh"),
+                commandHook("DOLLAR{CLAUDE_PLUGIN_ROOT}/scripts/escaped.sh"),
               ],
             },
           ],
@@ -829,7 +838,7 @@ describe("hookPathProblems", () => {
       },
       null,
       2,
-    );
+    ).replace("DOLLAR", String.raw`\u0024`);
 
     try {
       expect(
@@ -846,6 +855,12 @@ describe("hookPathProblems", () => {
           line: 18,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/scripts/ignored.local.sh, which git leaves out of the plugin. Commit the file, fix the path or remove it.",
+        },
+        {
+          path: "hooks/hooks.json",
+          line: 30,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/scripts/escaped.sh, which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {

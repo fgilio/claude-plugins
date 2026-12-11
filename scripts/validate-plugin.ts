@@ -152,8 +152,11 @@ const EXECUTED_BLOCK = /```!\s*\n?[\s\S]*?\n?```/g;
 
 const EXECUTED_SPAN = /(?<=^|\s)!`[^`]+`/gm;
 
-/** The languages of a code block that a shell reads. */
-const SHELL_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh|console|shellsession)$/i;
+/** The languages of a code block that a shell reads as one script. */
+const SCRIPT_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh)$/i;
+
+/** The languages of a shell transcript, where output sits between commands. */
+const TRANSCRIPT_LANGUAGE = /^(?:console|shellsession)$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -549,6 +552,19 @@ interface ShellContext {
   closers: string[];
 }
 
+/** A case statement's opening, up to "in". */
+const CASE = /(?<![^\s;&|()])case\s+\S+\s+in(?![^\s;&|()])/y;
+
+/** The word that ends a case statement. */
+const ESAC = /(?<![^\s;&|()])esac(?![^\s;&|()])/y;
+
+/** Whether a sticky pattern matches the text at an index. */
+function startsAt(pattern: RegExp, text: string, index: number): boolean {
+  pattern.lastIndex = index;
+
+  return pattern.test(text);
+}
+
 /** A heredoc operator and its delimiter, quoted or not. */
 const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;&|<>()]+))/y;
 
@@ -655,6 +671,14 @@ function shellContextAt(text: string): ShellContext {
         heredocs.push({ delimiter, stripsIndent: dash === "-" });
         index += heredoc.length - 1;
       }
+    } else if (startsAt(CASE, text, index)) {
+      // A pattern's ")" inside a case closes nothing, so the case closes at
+      // esac.
+      outer.push({ closer: "esac", quote });
+      index += 3;
+    } else if (opened?.closer === "esac" && startsAt(ESAC, text, index)) {
+      outer.pop();
+      index += 3;
     } else if (char === "(" && outer.length > 0) {
       outer.push({ closer: ")", quote });
     } else if (char === ")" && opened?.closer === ")") {
@@ -910,11 +934,24 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
     heading: onItsOwnLines,
     paragraph: onItsOwnLines,
     blockquote: onItsOwnLines,
-    code: (children, meta) =>
-      setAside(
+    code: (children, meta) => {
+      const language = meta?.language ?? "";
+
+      // Each transcript line reads on its own, so output never opens a
+      // quote for the next command.
+      if (TRANSCRIPT_LANGUAGE.test(language)) {
+        children
+          .split(/(?<!\\)\n/)
+          .forEach((line) => chunks.push({ text: line, kind: "shell" }));
+
+        return "\n";
+      }
+
+      return setAside(
         children,
-        SHELL_LANGUAGE.test(meta?.language ?? "") ? "shell" : "code",
-      ),
+        SCRIPT_LANGUAGE.test(language) ? "shell" : "code",
+      );
+    },
     codespan: (children) => setAside(children, "code"),
     html: onItsOwnLines,
     list: onItsOwnLines,
@@ -1121,15 +1158,32 @@ export function variablePaths(markdown: string): VariablePath[] {
 }
 
 /**
+ * JSON text with each \u escape of a printable ASCII character written
+ * out, so a variable spelled \u0024{...} is found where it sits. The JSON
+ * means the same, and each line keeps its number.
+ */
+function withAsciiSpelledOut(json: string): string {
+  return json.replaceAll(
+    /(?<!\\)((?:\\\\)*)\\u00([2-7][\da-f])/gi,
+    (escape, backslashes: string, hex: string) => {
+      const char = String.fromCodePoint(Number.parseInt(hex, 16));
+
+      return char === '"' || char === "\\" ? escape : `${backslashes}${char}`;
+    },
+  );
+}
+
+/**
  * The paths the command hooks in a hooks.json name through a variable,
  * read as a shell reads each command.
  */
 export function hookCommandPaths(json: string): VariablePath[] {
-  const occurrences = [...json.matchAll(PATH_VARIABLE)];
+  const source = withAsciiSpelledOut(json);
+  const occurrences = [...source.matchAll(PATH_VARIABLE)];
   let hooksFile: unknown;
 
   try {
-    hooksFile = JSON.parse(withTags(json, occurrences));
+    hooksFile = JSON.parse(withTags(source, occurrences));
   } catch {
     // hooksProblems reports a file that does not parse.
     return [];
@@ -1152,7 +1206,7 @@ export function hookCommandPaths(json: string): VariablePath[] {
     );
   const paths = passagePaths(commands);
 
-  return namedVariablePaths(json, occurrences, (_occurrence, position) =>
+  return namedVariablePaths(source, occurrences, (_occurrence, position) =>
     paths.get(position),
   );
 }
