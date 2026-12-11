@@ -1484,6 +1484,132 @@ describe("hookCommandPaths", () => {
     ]);
   });
 
+  test("reads the words env -S splits in a shell-form hook as env reads them", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              "env -S 'cat ${CLAUDE_PLUGIN_ROOT}/notes/report[1].md'",
+              "env -S 'cat $CLAUDE_PLUGIN_ROOT/notes/unbraced.md'",
+              "env -S \"cat '\\${CLAUDE_PLUGIN_ROOT}/notes/env-quoted.md'\"",
+              "env -S 'sh -c' 'cat $CLAUDE_PLUGIN_ROOT/scripts/after-split.sh'",
+              "env -S 'sh -c \"cat $CLAUDE_PLUGIN_ROOT/scripts/inner.sh\"'",
+              "env -S 'PATH=${CLAUDE_PLUGIN_ROOT}/split-bin:/usr/bin tool'",
+              "env -S 'cat ${CLAUDE_PLUGIN_ROOT}/notes/kept.md \\c ${CLAUDE_PLUGIN_ROOT}/notes/cut.md'",
+              "env -S 'cat ${CLAUDE_PLUGIN_ROOT}/notes/before.md #${CLAUDE_PLUGIN_ROOT}/notes/comment.md'",
+              "env -P /usr/bin sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/altpath.sh'",
+              'env -S \'env -S "sh -c" "cat $CLAUDE_PLUGIN_ROOT/scripts/twice.sh"\'',
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(
+      hookCommandPaths(json).map(({ path, knownPath }) => ({
+        path,
+        knownPath,
+      })),
+    ).toEqual([
+      { path: "/notes/report[1].md", knownPath: "/notes/report[1].md" },
+      { path: "/scripts/after-split.sh", knownPath: "/scripts/after-split.sh" },
+      { path: "/scripts/inner.sh", knownPath: "/scripts/inner.sh" },
+      { path: "/split-bin/", knownPath: "/split-bin/" },
+      { path: "/notes/kept.md", knownPath: "/notes/kept.md" },
+      { path: "/notes/before.md", knownPath: "/notes/before.md" },
+      { path: "/scripts/altpath.sh", knownPath: "/scripts/altpath.sh" },
+      { path: "/scripts/twice.sh", knownPath: "/scripts/twice.sh" },
+    ]);
+  });
+
+  test("keeps a glob in a shell assignment as part of the file name", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              "export PATH=${CLAUDE_PLUGIN_ROOT}/tools-*:$PATH",
+              "NOTES=${CLAUDE_PLUGIN_ROOT}/notes/draft-?.md tool",
+              "cat ${CLAUDE_PLUGIN_ROOT}/notes/draft-[ab].md",
+              "LIST=${CLAUDE_PLUGIN_ROOT}/notes/{a,b}.md tool",
+              "TOOL=${CLAUDE_PLUGIN_ROOT}/bin/$ARCH/tool run",
+              "CONFIG=${CLAUDE_PLUGIN_ROOT}/notes/a:b.md tool",
+              'env "NOTES="${CLAUDE_PLUGIN_ROOT}/notes/quoted-*.md tool',
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(
+      hookCommandPaths(json).map(({ path, knownPath }) => ({
+        path,
+        knownPath,
+      })),
+    ).toEqual([
+      { path: "/tools-*/", knownPath: "/tools-*/" },
+      { path: "/notes/draft-?.md", knownPath: "/notes/draft-?.md" },
+      { path: "/notes/draft-[ab].md", knownPath: "/notes/" },
+      { path: "/notes/{a,b}.md", knownPath: "/notes/" },
+      { path: "/bin/$ARCH/tool", knownPath: "/bin/" },
+      { path: "/notes/a:b.md", knownPath: "/notes/a:b.md" },
+      { path: "/notes/quoted-*.md", knownPath: "/notes/quoted-*.md" },
+    ]);
+    expect(
+      variablePaths("Run `NOTES=${CLAUDE_PLUGIN_ROOT}/notes/*.md tool`.").map(
+        ({ path, knownPath }) => ({ path, knownPath }),
+      ),
+    ).toEqual([{ path: "/notes/*.md", knownPath: "/notes/" }]);
+  });
+
+  test("ends a path at the comma or brace of a Bash brace expansion", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              'cat {"${CLAUDE_PLUGIN_ROOT}"/README.md,"${CLAUDE_PLUGIN_ROOT}"/notes/guide.md}',
+              "cat {${CLAUDE_PLUGIN_ROOT}/notes/a.md,${CLAUDE_PLUGIN_ROOT}/notes/b.md}",
+              'cat {"a}",${CLAUDE_PLUGIN_ROOT}/notes/double.md}',
+              "cat {'a}',${CLAUDE_PLUGIN_ROOT}/notes/single.md}",
+              "cat {a\\},${CLAUDE_PLUGIN_ROOT}/notes/escaped.md}",
+              'cat {a,"${CLAUDE_PLUGIN_ROOT}/notes/c,d.md"}',
+              'cat "${FILE:-${CLAUDE_PLUGIN_ROOT}/notes/e,f.md}"',
+              "cat ${FILE:-${CLAUDE_PLUGIN_ROOT}/notes/g,h.md}",
+              'cat "${CLAUDE_PLUGIN_ROOT}"/notes/{i,j}.md',
+              'cat {a,"x}${CLAUDE_PLUGIN_ROOT}/notes/quoted-brace.md"}',
+              "cat {a, ${CLAUDE_PLUGIN_ROOT}/notes/spaced.md}",
+              "cat {old,new}${CLAUDE_PLUGIN_ROOT}/notes/k,l.md",
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/README.md",
+      "/notes/guide.md",
+      "/notes/a.md",
+      "/notes/b.md",
+      "/notes/double.md",
+      "/notes/single.md",
+      "/notes/escaped.md",
+      "/notes/c,d.md",
+      "/notes/e,f.md",
+      "/notes/g,h.md",
+      "/notes/{i,j}.md",
+      "/notes/quoted-brace.md",
+      "/notes/spaced.md}",
+      "/notes/k,l.md",
+    ]);
+    expect(
+      variablePaths(
+        "Run `cat {${CLAUDE_PLUGIN_ROOT}/notes/a.md,${CLAUDE_PLUGIN_ROOT}/notes/b.md}`.",
+      ).map(({ path }) => path),
+    ).toEqual(["/notes/a.md", "/notes/b.md"]);
+  });
+
   test("reads PATH entries after a quoted or bundled prefix, and a path past nested defaults", () => {
     const json = JSON.stringify({
       hooks: {

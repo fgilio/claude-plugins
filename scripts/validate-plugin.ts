@@ -633,12 +633,15 @@ interface ShellContext {
 }
 
 /**
- * A PATH-style assignment up to the text's end, as in PATH= or
- * export CLASSPATH="lib:, where ":" separates the entries. The value so far
- * is one shell word, quoted parts included.
+ * An assignment up to the text's end, as in PATH= or
+ * export CLASSPATH="lib:. The value so far is one shell word, quoted parts
+ * included.
  */
-const PATH_LIST =
-  /(?<![^\s;&|(])([A-Za-z_]*PATH)\+?=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
+const ASSIGNMENT_WORD =
+  /(?<![^\s;&|(])([A-Za-z_]\w*)\+?=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
+
+/** A PATH-style name, whose value lists entries that ":" separates. */
+const LIST_NAME = /^[A-Za-z_]*PATH$/;
 
 /** What ends a list entry: a ":", or one an expansion such as ${PATH:+:$PATH} adds. */
 const LIST_SEPARATOR = /:|\$\{\w+:?[-+]["']?:/;
@@ -652,21 +655,21 @@ const ASSIGNING_PREFIX = /^(?:.*\/)?(?:env|sudo)$/;
 /** A NAME=value word. */
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
 
-/** A quote that opens a whole PATH-style word, as in env "PATH=...". */
-const QUOTED_ASSIGNMENT = /(?<![^\s;&|(])(["'])([A-Za-z_]*PATH\+?=)/g;
+/** A quote that opens a whole assignment word, as in env "PATH=...". */
+const QUOTED_ASSIGNMENT = /(?<![^\s;&|(])(["'])([A-Za-z_]\w*\+?=)/g;
 
 /**
- * The list a PATH-style assignment the text ends in names, such as PATH.
- * The assignment counts only before the command word, or after a builtin
- * such as export.
+ * The name an assignment the text ends in assigns, such as PATH. The
+ * assignment counts only before the command word, or after a builtin such
+ * as export.
  */
-function assignedList(textBefore: string): string | undefined {
+function assignedName(textBefore: string): string | undefined {
   const joined = textBefore.replaceAll("\\\n", "");
   const lineStart = joined.lastIndexOf("\n") + 1;
   const written = joined.slice(lineStart);
   // Quote removal makes "PATH=a" read as PATH="a", for what reads arguments.
   const line = written.replace(QUOTED_ASSIGNMENT, "$2$1");
-  const assignment = PATH_LIST.exec(line);
+  const assignment = ASSIGNMENT_WORD.exec(line);
 
   // Inside a quote, as in NOTE="Set PATH=...", PATH= is text.
   if (
@@ -1126,19 +1129,33 @@ function withDoubleQuotesTakenOff(text: string): string {
   );
 }
 
+/** Text that ends where a shell word starts. */
+const AT_WORD_START = /^$|[\s;&|(`]$/;
+
 /** What stands in for the operand a shell's -c script would be. */
 const SCRIPT_MARK = "\uE004";
 
 /**
- * The text around a variable inside a -c script for another shell, as in
- * bash -c '<script>', with the quoting taken off. That script reads as a
- * script of its own. Its shell word may join quoted parts, as in
+ * A word the command in the text hands on with the variable in it, read
+ * with the shell's quoting taken off: a -c script for another shell, as in
+ * bash -c '<script>', or a word env -S splits its command line into, as in
+ * env -S 'cat <path>'. The shell word may join quoted parts, as in
  * 'cat "'"$VAR"'/file"'.
  */
-function nestedScript(
-  textBefore: string,
-  after: string,
-): { textBefore: string; after: string } | undefined {
+interface NestedWord {
+  /** The word's text before the variable. */
+  textBefore: string;
+  /** The word's text after the variable. */
+  after: string;
+  /** Whether the word is a script for another shell, or else an argument. */
+  isScript: boolean;
+  /** The list an argument such as PATH=<path> names for env. */
+  list: string | undefined;
+  /** Whether env -S expands a ${NAME} there, as it does outside single quotes. */
+  envExpands: boolean;
+}
+
+function nestedWord(textBefore: string, after: string): NestedWord | undefined {
   const { openQuote, quoteStart } = shellContextAt(textBefore);
   const partStart = openQuote === "'" || openQuote === '"' ? quoteStart : -1;
   // A $'...' part reads on with its escapes decoded.
@@ -1148,29 +1165,41 @@ function nestedScript(
   ).replaceAll("\\\n", "");
   const tokens = commandTokens(head);
   // The parts of the word that come before the one the variable sits in.
-  const joined = /^$|[\s;&|(`]$/.test(head) ? "" : (tokens.pop() ?? "");
+  const joined = AT_WORD_START.test(head) ? "" : (tokens.pop() ?? "");
   const [command = "", ...args] =
     withoutRedirections(tokens).map(withQuotesRemoved);
-  const joinedValue = wordValue(joined);
-
-  if (
-    !execFormScript(command, [
-      ...args,
-      `${joinedValue}${SCRIPT_MARK}`,
-    ])?.endsWith(SCRIPT_MARK)
-  ) {
-    return undefined;
-  }
-
   // A backslash before the variable's "$" comes off with the quoting.
   const partBefore =
     partStart === -1
       ? ""
       : wordValue(`${textBefore.slice(partStart)}$`).slice(0, -1);
+  const valueBefore = `${wordValue(joined)}${partBefore}`;
+  const word = `${valueBefore}${SCRIPT_MARK}${wordValue(partStart === -1 ? after : `${opener}${after}`)}`;
+  const isSplit = commandStart([command, ...args, word]).commandLine === word;
+  const [nestedCommand = "", ...nestedArgs] = withSplitStrings([
+    command,
+    ...args,
+    word,
+  ]).filter((each) => typeof each === "string");
+  const nested = nestedArgs.find((each) => each.includes(SCRIPT_MARK));
+  const isScript =
+    nested !== undefined &&
+    execFormScript(nestedCommand, nestedArgs) === nested;
+
+  if (!isSplit && !isScript) {
+    return undefined;
+  }
+
+  const [wordBefore = "", wordAfter = ""] = (nested ?? "").split(SCRIPT_MARK);
 
   return {
-    textBefore: withoutSplitFlag(`${joinedValue}${partBefore}`),
-    after: wordValue(partStart === -1 ? after : `${opener}${after}`),
+    textBefore: wordBefore,
+    after: wordAfter,
+    isScript,
+    list: execFormAssignments(nestedCommand, nestedArgs).has(nested)
+      ? LITERAL_PATH_LIST.exec(wordBefore)?.[1]
+      : undefined,
+    envExpands: isSplit && splitString(valueBefore).openQuote !== "'",
   };
 }
 
@@ -1244,6 +1273,44 @@ function withoutClosingBrace(
   return text;
 }
 
+/** How to read a shell word. */
+interface WordReading {
+  kind: "code" | "shell";
+  /** Whether a backtick opens a command substitution, which leaves the path open. */
+  backtickOpens: boolean;
+  /** Whether the word sits in a brace expansion, whose "," and "}" end it. */
+  inBraces: boolean;
+  /** Whether "*", "?" and "[" are part of the file name, as in an assignment. */
+  globsLiteral: boolean;
+}
+
+/**
+ * What leaves a path open in an assignment, where no glob expands. A brace
+ * still may, as after export.
+ */
+const OPEN_PART_IN_ASSIGNMENT = /[{$]/;
+
+/**
+ * Whether the shell word the text ends in sits in a brace expansion, as in
+ * {a.md,"<path>, where an unquoted "," or "}" ends the path.
+ */
+function isInBraceExpansion(
+  textBefore: string,
+  { openQuote, quoteStart }: ShellContext,
+): boolean {
+  const head = openQuote === "" ? textBefore : textBefore.slice(0, quoteStart);
+  const word = AT_WORD_START.test(head)
+    ? ""
+    : (commandTokens(head).at(-1) ?? "");
+  // Quotes, escapes and ${ } hold no brace of the expansion.
+  const braces = word.replaceAll(
+    /'[^']*'|"(?:[^"\\]|\\[^])*"|\\[^]|\$\{[^}]*\}?/g,
+    "",
+  );
+
+  return braces.split("{").length > braces.split("}").length;
+}
+
 /**
  * The characters that end an unquoted word: a shell's own in a shell
  * block, and the punctuation that ends a path in other code.
@@ -1267,11 +1334,11 @@ const ESCAPE_IN_DOUBLE_QUOTES = /\\([\\"$`])/g;
  */
 function shellWord(
   text: string,
-  kind: "code" | "shell",
-  backtickOpens = false,
+  { kind, backtickOpens, inBraces, globsLiteral }: WordReading,
 ): NamedPath {
+  const wordEnd = `${WORD_END[kind]}${inBraces ? ",}" : ""}`;
   const parts = new RegExp(
-    String.raw`\$'((?:[^'\\\n]|\\.)*)'|'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|((?:(?!\$')[^${WORD_END[kind]}])+)`,
+    String.raw`\$'((?:[^'\\\n]|\\.)*)'|'([^'\n]*)'|"((?:[^"\\\n]|\\.)*)"|\\(.)|(<[^\s<>/]*>)|((?:(?!\$')[^${wordEnd}])+)`,
     "y",
   );
   let path = "";
@@ -1304,7 +1371,7 @@ function shellWord(
     if (placeholder !== undefined) {
       openAt = 0;
     } else if (plain !== undefined) {
-      openAt = plain.search(OPEN_PART);
+      openAt = plain.search(globsLiteral ? OPEN_PART_IN_ASSIGNMENT : OPEN_PART);
     } else if (single !== undefined) {
       openAt = single.search(/</);
     } else if (double !== undefined) {
@@ -1364,19 +1431,25 @@ function pathInCode(
     );
   }
 
-  const script = nestedScript(textBefore, after);
+  const handedOn = nestedWord(textBefore, after);
 
-  if (script !== undefined) {
-    return pathInCode(script.textBefore, script.after, "shell");
+  if (handedOn?.isScript) {
+    return pathInCode(handedOn.textBefore, handedOn.after, "shell");
+  }
+
+  if (handedOn !== undefined) {
+    return pathInLiteral(handedOn.after, handedOn.list);
   }
 
   const quote =
     context.quote !== "" && (previous === '"' || previous === "'")
       ? previous
       : context.quote;
+  const assigned = assignedName(textBefore);
   // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
-  const list = assignedList(textBefore);
+  const list =
+    assigned !== undefined && LIST_NAME.test(assigned) ? assigned : undefined;
   const listed =
     list === undefined ? undefined : after.split(LIST_SEPARATOR)[0];
   const element =
@@ -1403,9 +1476,15 @@ function pathInCode(
     );
     quoteInside = quoteInside === "" ? quoteOutside : quoteInside;
   }
-  // In a shell block, a backtick opens a command substitution unless it
-  // closes the one the path sits in.
-  const backtickOpens = kind === "shell" && context.closers.at(-1) !== "`";
+  const reading: WordReading = {
+    kind,
+    // In a shell block, a backtick opens a command substitution unless it
+    // closes the one the path sits in.
+    backtickOpens: kind === "shell" && context.closers.at(-1) !== "`",
+    inBraces: isInBraceExpansion(textBefore, context),
+    // A shell expands no glob in an assignment.
+    globsLiteral: kind === "shell" && assigned !== undefined,
+  };
 
   // In "...", an escaped quote opens a quote of a nested command, as in
   // bash -c "cat \"<path>\"" or "`cat \"<path>\"`", so the outer quoting
@@ -1424,21 +1503,18 @@ function pathInCode(
     const nested = /^(?:[^"\\]|\\.)*/.exec(joined)?.[0] ?? "";
     const word = shellWord(
       `"${nested.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1")}`,
-      kind,
-      backtickOpens,
+      reading,
     );
 
     return word.path.startsWith("/") ? word : undefined;
   }
 
   const quoted =
-    quote === ""
-      ? undefined
-      : shellWord(`${quote}${joined}`, kind, backtickOpens);
+    quote === "" ? undefined : shellWord(`${quote}${joined}`, reading);
   // A quote that does not close on its line ends the word.
   const word =
     quoted === undefined || quoted.path === ""
-      ? shellWord(joined, kind, backtickOpens)
+      ? shellWord(joined, reading)
       : quoted;
 
   if (!word.path.startsWith("/")) {
@@ -1704,7 +1780,7 @@ function withTags(source: string, occurrences: RegExpExecArray[]): string {
  * shell-form hook gets no such writing, so its shell expands both
  * spellings from the environment, as it expands a bare $CLAUDE_PLUGIN_ROOT
  * anywhere: outside single quotes and comments, in a command or an
- * unquoted heredoc body.
+ * unquoted heredoc body. env -S expands ${NAME} in its command line.
  */
 function reachesCommand(
   variable: string,
@@ -1723,11 +1799,13 @@ function reachesCommand(
   const expands =
     !isEscaped(`${textBefore}$`, textBefore.length) &&
     shellContextAt(textBefore).expands;
-  const script = nestedScript(textBefore, "");
+  const nested = nestedWord(textBefore, "");
 
   return (
     expands ||
-    (script !== undefined && reachesCommand(variable, kind, script.textBefore))
+    (nested?.envExpands === true && variable.startsWith("${")) ||
+    (nested?.isScript === true &&
+      reachesCommand(variable, kind, nested.textBefore))
   );
 }
 
@@ -2038,35 +2116,21 @@ function commandHookPassages(hook: unknown): Passage[] {
 
 /**
  * The strings of an exec-form command and its args, each with how to read
- * it. The words env -S splits a command line into take its place among the
- * args, with no shell, so a glob in them is part of the file name unless
- * they hand a shell a script.
+ * it. No shell reads them, so a glob in them is part of the file name
+ * unless they hand a shell a script.
  */
 function execFormPassages(
   command: string,
   args: readonly unknown[],
 ): Passage[] {
-  const { start, commandLine } = commandStart([command, ...args]);
-
-  if (typeof commandLine === "string") {
-    // The flag goes too when the command line is a word of its own.
-    const flagAt = start - 1;
-    const rest = args.slice(flagAt + (args[flagAt] === commandLine ? 1 : 2));
-
-    return execFormPassages(command, [
-      ...args.slice(0, flagAt),
-      ...splitStringWords(withoutSplitFlag(commandLine)),
-      ...rest,
-    ]);
-  }
-
-  const script = execFormScript(command, args);
-  const assignments = execFormAssignments(command, args);
-  const powerShellScript = powerShellScriptArgs(command, args);
+  const [, ...splitArgs] = withSplitStrings([command, ...args]);
+  const script = execFormScript(command, splitArgs);
+  const assignments = execFormAssignments(command, splitArgs);
+  const powerShellScript = powerShellScriptArgs(command, splitArgs);
 
   return [
     command,
-    ...args
+    ...splitArgs
       .filter((arg) => typeof arg === "string")
       .filter((arg) => !powerShellScript.has(arg)),
   ].flatMap((text, index): Passage[] => {
@@ -2097,12 +2161,33 @@ const SPLIT_STRING_ESCAPES = new Map([
 ]);
 
 /**
- * The words env -S splits a command line into, as GNU and BSD env split
- * it: quotes group a word, a backslash escapes, \_ is a space inside double
- * quotes and breaks the word outside them, \c ends the line, and a word
- * that starts with # starts a comment.
+ * The words with each command line env -S splits put in its place, as env
+ * reads them. The flag goes too.
  */
-function splitStringWords(text: string): string[] {
+function withSplitStrings(words: readonly unknown[]): unknown[] {
+  const { start, commandLine } = commandStart(words);
+
+  if (typeof commandLine !== "string") {
+    return [...words];
+  }
+
+  // The command line is either the flag's word, as in -Scat, or the next.
+  const rest = words.slice(start + (words[start] === commandLine ? 1 : 2));
+
+  return withSplitStrings([
+    ...words.slice(0, start),
+    ...splitString(withoutSplitFlag(commandLine)).words,
+    ...rest,
+  ]);
+}
+
+/**
+ * The words env -S splits a command line into, as GNU and BSD env split
+ * it, and the quote it leaves open: quotes group a word, a backslash
+ * escapes, \_ is a space inside double quotes and breaks the word outside
+ * them, \c ends the line, and a word that starts with # starts a comment.
+ */
+function splitString(text: string): { words: string[]; openQuote: string } {
   const words: string[] = [];
   let word: string | undefined;
   let quote = "";
@@ -2145,7 +2230,10 @@ function splitStringWords(text: string): string[] {
     }
   }
 
-  return [...words, ...(word === undefined ? [] : [word])];
+  return {
+    words: [...words, ...(word === undefined ? [] : [word])],
+    openQuote: quote,
+  };
 }
 
 /**
@@ -2177,7 +2265,7 @@ function isWordLike(word: unknown, pattern: RegExp): word is string {
  * letter, and the long ones by name.
  */
 const PREFIX_OPTIONS_WITH_VALUE = new Map([
-  ["env", { letters: /[uCS]/, names: /^--(?:unset|chdir|split-string)$/ }],
+  ["env", { letters: /[uCPS]/, names: /^--(?:unset|chdir|split-string)$/ }],
   ["exec", { letters: /a/, names: undefined }],
   [
     "sudo",
@@ -2287,20 +2375,14 @@ const LONG_OPTION_WITH_VALUE = /^--(?:rcfile|init-file)$/;
  * The script a command and its args hand a shell with -c, if they do: the
  * first operand, or the one after "--". The shell may follow prefixes such
  * as env, and any -c past its options is an argument of the script. The
- * command line an env -S splits reads as a script too.
+ * words read as withSplitStrings gives them.
  */
 function execFormScript(
   command: string,
   commandArgs: readonly unknown[],
 ): string | undefined {
   const words: unknown[] = [command, ...commandArgs];
-  const { start, commandLine } = commandStart(words);
-
-  if (commandLine !== undefined) {
-    return typeof commandLine === "string" ? commandLine : undefined;
-  }
-
-  const [shell, ...args] = words.slice(start);
+  const [shell, ...args] = words.slice(commandStart(words).start);
 
   if (!isWordLike(shell, SHELL_COMMAND)) {
     return undefined;
