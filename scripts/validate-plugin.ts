@@ -166,6 +166,9 @@ const SCRIPT_LANGUAGE = /^(?:bash|sh|shell|zsh|ksh)$/i;
 /** The languages of a shell transcript, where output sits between commands. */
 const TRANSCRIPT_LANGUAGE = /^(?:console|shellsession)$/i;
 
+/** The prompt before a command in a transcript, as in "$ " or "me@box:~$ ". */
+const PROMPT = /^\s*(?:\[[^\]\n]*\]|\S*[@:~\\])?[$#%>] /;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -597,6 +600,11 @@ interface ShellContext {
   openQuote: string;
   /** Whether the text ends in a comment or a heredoc body, which read as prose. */
   isProse: boolean;
+  /**
+   * Whether a variable where the text ends expands, as it does outside
+   * single quotes, comments and quoted heredoc bodies.
+   */
+  expands: boolean;
   /** What closes each open substitution, group or ${ }, innermost last. */
   closers: string[];
 }
@@ -648,7 +656,7 @@ const HEREDOC =
 interface Heredoc {
   delimiter: string;
   stripsIndent: boolean;
-  /** Whether the body runs $( ) and backticks, as when no quote marks the word. */
+  /** Whether the body expands, as when no quote marks the word. */
   expands: boolean;
 }
 
@@ -708,7 +716,13 @@ function heredocBodiesEnd(
  * in a quote context of its own, even inside double quotes.
  */
 function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
-  const prose = { quote: "", openQuote: "", isProse: true, closers: [] };
+  const prose = {
+    quote: "",
+    openQuote: "",
+    isProse: true,
+    expands: false,
+    closers: [],
+  };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
   const outer: { closer: string; quote: string }[] = [];
@@ -815,7 +829,13 @@ function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
     }
   }
 
-  // Inside ${ }, the quote around the expansion still holds.
+  // The text ends in a heredoc body, whose variables expand.
+  if (quote === BODY) {
+    return { ...prose, expands: true };
+  }
+
+  // Inside ${ }, the quote around the expansion still holds. In a heredoc
+  // body, the word reads unquoted.
   let quoteAround = quote;
 
   for (const opened of outer.toReversed()) {
@@ -826,17 +846,43 @@ function shellContextAt(text: string, tabsExpanded: boolean): ShellContext {
     quoteAround = opened.quote;
   }
 
-  // The text ends in a heredoc body, or in a ${ } the body expands.
-  if (quoteAround === BODY) {
-    return prose;
-  }
-
   return {
-    quote: quoteAround,
+    quote: quoteAround === BODY ? "" : quoteAround,
     openQuote: quote,
     isProse: false,
+    expands: quote !== "'",
     closers: outer.map(({ closer }) => closer),
   };
+}
+
+/**
+ * The text with each backslash and line break the shell joins taken out.
+ * Single quotes keep both, so a quote the text starts inside counts.
+ */
+function withContinuationsJoined(text: string, quote: string): string {
+  let joined = "";
+  let open = quote;
+
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
+
+    if (open !== "'" && char === "\\") {
+      joined +=
+        text.charAt(index + 1) === "\n" ? "" : text.slice(index, index + 2);
+      index++;
+      continue;
+    }
+
+    if (char === open) {
+      open = "";
+    } else if (open === "" && (char === "'" || char === '"')) {
+      open = char;
+    }
+
+    joined += char;
+  }
+
+  return joined;
 }
 
 /**
@@ -983,7 +1029,7 @@ function pathInCode(
     (context.closers.findLastIndex((closer) => closer !== "}") + 1);
   const joined = Array.from({ length: expansions }).reduce<string>(
     (text) => withoutClosingBrace(text, context.openQuote),
-    after.replaceAll("\\\n", ""),
+    withContinuationsJoined(after, context.openQuote),
   );
   // In a shell block, a backtick opens a command substitution unless it
   // closes the one the path sits in.
@@ -1005,6 +1051,7 @@ function pathInCode(
 
     return word.path.startsWith("/") ? word : undefined;
   }
+
   const quoted =
     quote === ""
       ? undefined
@@ -1155,13 +1202,22 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
       const tabsExpanded = asWritten === undefined && markdown.includes("\t");
 
       // Each transcript line reads on its own, so output never opens a
-      // quote for the next command.
+      // quote for the next command. A line after a prompt is a command, and
+      // any other is output, which reads as prose.
       if (TRANSCRIPT_LANGUAGE.test(language)) {
-        code
-          .split(/(?<!\\)\n/)
-          .forEach((line) =>
-            chunks.push({ text: line, kind: "shell", tabsExpanded }),
+        for (const line of code.split(/(?<!\\)\n/)) {
+          const prompt = PROMPT.exec(line)?.[0];
+
+          chunks.push(
+            prompt === undefined
+              ? { text: line, kind: "text" }
+              : {
+                  text: line.slice(prompt.length),
+                  kind: "shell",
+                  tabsExpanded,
+                },
           );
+        }
 
         return "\n";
       }
@@ -1267,7 +1323,8 @@ function withTags(source: string, occurrences: RegExpExecArray[]): string {
 /**
  * Whether a variable, as the text spells it, reaches what reads the path.
  * Claude Code substitutes ${NAME} anywhere. A shell expands a bare
- * $CLAUDE_PLUGIN_ROOT only in a command, outside single quotes.
+ * $CLAUDE_PLUGIN_ROOT outside single quotes and comments, in a command or
+ * an unquoted heredoc body.
  */
 function reachesCommand(
   variable: string,
@@ -1283,9 +1340,7 @@ function reachesCommand(
     return false;
   }
 
-  const context = shellContextAt(textBefore, tabsExpanded);
-
-  return !context.isProse && context.openQuote !== "'";
+  return shellContextAt(textBefore, tabsExpanded).expands;
 }
 
 /**
@@ -1495,16 +1550,41 @@ function commandHookPassages(hook: unknown): Passage[] {
     return [];
   }
 
+  const command = hook["command"];
   const args: unknown = hook["args"];
 
   if (!Array.isArray(args)) {
-    return [{ text: hook["command"], kind: "shell" }];
+    return [{ text: command, kind: "shell" }];
   }
 
-  return [
-    hook["command"],
-    ...args.filter((arg) => typeof arg === "string"),
-  ].map((text): Passage => ({ text, kind: "literal" }));
+  const script = execFormScript(command, args);
+
+  return [command, ...args.filter((arg) => typeof arg === "string")].map(
+    (text, index): Passage => ({
+      text,
+      kind: index > 0 && text === script ? "shell" : "literal",
+    }),
+  );
+}
+
+/** A shell an exec-form hook can hand a script. */
+const SHELL_COMMAND = /(?:^|\/)(?:ba|da|k|z)?sh$/;
+
+/** An option that gives a shell its script, as -c or -lc do. */
+const SCRIPT_OPTION = /^-[a-z]*c[a-z]*$/i;
+
+/** The script an exec-form hook hands a shell after -c, if it does. */
+function execFormScript(command: string, args: unknown[]): string | undefined {
+  if (!SHELL_COMMAND.test(command)) {
+    return undefined;
+  }
+
+  const option = args.findIndex(
+    (arg) => typeof arg === "string" && SCRIPT_OPTION.test(arg),
+  );
+  const script: unknown = option === -1 ? undefined : args[option + 1];
+
+  return typeof script === "string" ? script : undefined;
 }
 
 /**
@@ -1568,7 +1648,7 @@ function frontmatterPassages(
     ? Object.entries(fields).flatMap(([field, value]) =>
         yamlStrings(value, field, fields).map(({ text, key, holder }) => ({
           text,
-          kind: frontmatterKind(field, key, holder),
+          kind: frontmatterKind(field, key, holder, text),
         })),
       )
     : yamlStrings(fields, "", undefined).map(({ text }) => ({
@@ -1581,6 +1661,7 @@ function frontmatterKind(
   field: string,
   key: string,
   holder: unknown,
+  text: string,
 ): PathKind {
   if (field === "allowed-tools") {
     return "code";
@@ -1590,13 +1671,13 @@ function frontmatterKind(
     return "text";
   }
 
-  const isExecForm =
-    isRecord(holder) &&
-    typeof holder["command"] === "string" &&
-    Array.isArray(holder["args"]);
+  const command = isRecord(holder) ? holder["command"] : undefined;
+  const args = isRecord(holder) ? holder["args"] : undefined;
 
-  if (isExecForm) {
-    return "literal";
+  if (typeof command === "string" && Array.isArray(args)) {
+    return key === "args" && text === execFormScript(command, args)
+      ? "shell"
+      : "literal";
   }
 
   return key === "command" ? "shell" : "text";

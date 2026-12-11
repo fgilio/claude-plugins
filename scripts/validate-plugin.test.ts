@@ -674,10 +674,17 @@ describe("variablePaths", () => {
       "    EOF",
       "It's ${CLAUDE_PLUGIN_ROOT}/notes/four.md,",
       "\tEOF",
+      "cat '${CLAUDE_PLUGIN_ROOT}/notes/single\\",
+      "kept.md'",
+      'cat "${CLAUDE_PLUGIN_ROOT}/notes/double\\',
+      'joined.md"',
       "```",
       "```console",
       "$ echo 'start'",
       "It's ready",
+      "Found ${CLAUDE_PLUGIN_ROOT}/notes/found.md.",
+      "me@box:~$ cat ${CLAUDE_PLUGIN_ROOT}/notes/prompted.md,old",
+      "50% ${CLAUDE_PLUGIN_ROOT}/notes/pct.md,",
       "$ wc -l ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh && echo 'done'",
       "```",
     ].join("\n");
@@ -706,7 +713,12 @@ describe("variablePaths", () => {
       { path: "/after-mixed.md,old", line: 36 },
       { path: "/notes/sub,dir.md", line: 38 },
       { path: "/notes/four.md", line: 42 },
-      { path: "/scripts/run.sh", line: 48 },
+      { path: "/notes/single", line: 44 },
+      { path: "/notes/doublejoined.md", line: 46 },
+      { path: "/notes/found.md", line: 52 },
+      { path: "/notes/prompted.md,old", line: 53 },
+      { path: "/notes/pct.md", line: 54 },
+      { path: "/scripts/run.sh", line: 55 },
     ]);
   });
 
@@ -888,6 +900,11 @@ describe("variablePaths", () => {
       "        - type: command",
       "          command: cat ${CLAUDE_PLUGIN_ROOT}/notes/shell\\ file.md",
       "          args: not a list",
+      "        - type: command",
+      "          command: sh",
+      "          args:",
+      "            - -c",
+      "            - 'cat \"${CLAUDE_PLUGIN_ROOT}/notes/script file.md\"'",
       "---",
     ].join("\n");
 
@@ -897,6 +914,7 @@ describe("variablePaths", () => {
       { path: "/bin/tool", kind: "literal" },
       { path: "/notes/a b.md,old", kind: "literal" },
       { path: "/notes/shell file.md", kind: "shell" },
+      { path: "/notes/script file.md", kind: "shell" },
     ]);
   });
 
@@ -1107,6 +1125,20 @@ describe("hookCommandPaths", () => {
                   7,
                 ],
               },
+              {
+                type: "command",
+                command: "/bin/bash",
+                args: [
+                  "-lc",
+                  'test -f "${CLAUDE_PLUGIN_ROOT}/notes/script.md" && cat $CLAUDE_PLUGIN_ROOT/notes/bare.md',
+                  "${CLAUDE_PLUGIN_ROOT}/notes/positional.md,old",
+                ],
+              },
+              {
+                type: "command",
+                command: "python3",
+                args: ["-c", "${CLAUDE_PLUGIN_ROOT}/notes/py thon.md"],
+              },
             ],
           },
         ],
@@ -1132,10 +1164,26 @@ describe("hookCommandPaths", () => {
         knownPath: "/cache/",
         kind: "literal",
       },
+      {
+        path: "/notes/script.md",
+        knownPath: "/notes/script.md",
+        kind: "shell",
+      },
+      { path: "/notes/bare.md", knownPath: "/notes/bare.md", kind: "shell" },
+      {
+        path: "/notes/positional.md,old",
+        knownPath: "/notes/positional.md,old",
+        kind: "literal",
+      },
+      {
+        path: "/notes/py thon.md",
+        knownPath: "/notes/py thon.md",
+        kind: "literal",
+      },
     ]);
   });
 
-  test("runs the substitutions in an unquoted heredoc body, never a quoted one", () => {
+  test("expands an unquoted heredoc body and runs its substitutions, never a quoted one's", () => {
     const json = JSON.stringify({
       hooks: {
         SessionStart: [
@@ -1162,6 +1210,8 @@ describe("hookCommandPaths", () => {
     expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
       "/scripts/sub.sh",
       "/scripts/tick.sh",
+      "/scripts/text.sh",
+      "/scripts/default.sh",
     ]);
   });
 
