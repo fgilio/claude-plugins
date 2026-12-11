@@ -338,6 +338,14 @@ export function symbolicLinkProblems({
   }));
 }
 
+/**
+ * Whether a link names a folder: it ends in "/", or in a "." or ".." that
+ * a URL resolves to one.
+ */
+function namesFolder(path: string): boolean {
+  return /(?:^|\/)\.{0,2}$/.test(path);
+}
+
 /** Whether Claude Code substitutes this variable in this Markdown file. */
 function substitutes(path: string, variable: PathVariable): boolean {
   return variable === "CLAUDE_PLUGIN_ROOT"
@@ -388,7 +396,7 @@ export function brokenLinkTargets(
     return openingProblem(
       plugin,
       root,
-      file.endsWith("/") ? `${fromRoot}/` : fromRoot,
+      namesFolder(file) ? `${fromRoot}/` : fromRoot,
     );
   };
 
@@ -608,7 +616,13 @@ function pathInCode(
 ): NamedPath | undefined {
   const lineQuote = openQuoteAt(lineBefore.replaceAll("\\\n", ""));
   const previous = lineBefore.slice(-1);
-  const joined = after.replaceAll("\\\n", "");
+  const continued = after.replaceAll("\\\n", "");
+  // Inside ${NAME:-default}, the default ends at its closing brace.
+  const isInExpansion =
+    lineBefore.split("${").length > lineBefore.split("}").length;
+  const braceEnd = continued.indexOf("}");
+  const joined =
+    isInExpansion && braceEnd !== -1 ? continued.slice(0, braceEnd) : continued;
 
   if (lineQuote === "#") {
     return pathInText(lineBefore, after);
@@ -882,7 +896,7 @@ export function variablePathProblems(
         plugin,
         folder,
         kind === "link"
-          ? `${fromFolder}${named.endsWith("/") ? "/" : ""}`
+          ? `${fromFolder}${namesFolder(named) ? "/" : ""}`
           : knownPath,
       );
 
@@ -1085,11 +1099,14 @@ export async function validatePlugin(root: string): Promise<{
   problems: PluginProblem[];
 }> {
   const plugin = installedPlugin(root);
-  const markdownPaths = filesGitWouldCommit(root, ["*.md"]);
-  const hooksPaths = filesGitWouldCommit(root, ["hooks/hooks.json"]);
-  const manifestPaths = filesGitWouldCommit(root, [
-    ".claude-plugin/plugin.json",
-  ]);
+  // symbolicLinkProblems reports a link, so its target is never read.
+  const filesToRead = (pathspec: string) =>
+    filesGitWouldCommit(root, [pathspec]).filter(
+      (path) => !plugin.links.has(path),
+    );
+  const markdownPaths = filesToRead("*.md");
+  const hooksPaths = filesToRead("hooks/hooks.json");
+  const manifestPaths = filesToRead(".claude-plugin/plugin.json");
 
   const markdownProblems = await Promise.all(
     markdownPaths.map(async (path) => {

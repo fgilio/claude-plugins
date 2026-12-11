@@ -296,7 +296,7 @@ describe("linkProblems", () => {
         linkProblems(
           installedPlugin(root),
           "README.md",
-          "[gone](gone.md)\n\n[out](../x.md)\n\n[through a file](README.md/gone.md)\n",
+          "[gone](gone.md)\n\n[out](../x.md)\n\n[through a file](README.md/gone.md) [as a folder](README.md/.)\n",
         ),
       ).toEqual([
         {
@@ -316,6 +316,12 @@ describe("linkProblems", () => {
           line: 5,
           message:
             "links to README.md/gone.md, which does not exist. Fix the path or remove the link.",
+        },
+        {
+          path: "README.md",
+          line: 5,
+          message:
+            "links to README.md/., which does not exist. Fix the path or remove the link.",
         },
       ]);
     } finally {
@@ -554,6 +560,7 @@ describe("variablePaths", () => {
       "cat ${CLAUDE_PLUGIN_ROOT}/docs/report,final.md ${CLAUDE_PLUGIN_ROOT}/docs/\\",
       "next.md",
       'echo "$( (true); cat ${CLAUDE_PLUGIN_ROOT}/group.md )"',
+      'config="${CONFIG:-${CLAUDE_PLUGIN_ROOT}/default.json}"',
       'cat "\\',
       '${CLAUDE_PLUGIN_ROOT}/notes/my file.md"',
       "```",
@@ -578,11 +585,12 @@ describe("variablePaths", () => {
       { path: "/docs/report,final.md", line: 8 },
       { path: "/docs/next.md", line: 8 },
       { path: "/group.md", line: 10 },
-      { path: "/notes/my file.md", line: 12 },
-      { path: "/scripts/check.ts", line: 15 },
-      { path: "/README.md", line: 16 },
-      { path: "/notes.md", line: 17 },
-      { path: "/missing.md", line: 18 },
+      { path: "/default.json", line: 11 },
+      { path: "/notes/my file.md", line: 13 },
+      { path: "/scripts/check.ts", line: 16 },
+      { path: "/README.md", line: 17 },
+      { path: "/notes.md", line: 18 },
+      { path: "/missing.md", line: 19 },
     ]);
   });
 
@@ -808,6 +816,7 @@ describe("variablePathProblems", () => {
             "Read ${CLAUDE_PLUGIN_ROOT}/references/guide.md/more.md.",
             "List ${CLAUDE_PLUGIN_ROOT}/references/guide.md/. here.",
             "Read ${CLAUDE_PLUGIN_ROOT}/$subdir/../../README.md.",
+            "See [a folder](${CLAUDE_PLUGIN_ROOT}/references/guide.md/.).",
           ].join("\n"),
         ),
       ).toEqual([
@@ -850,6 +859,12 @@ describe("variablePathProblems", () => {
         {
           path,
           line: 9,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/., which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 11,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/references/guide.md/., which does not exist. Fix the path or remove it.",
         },
@@ -1106,28 +1121,16 @@ describe("validatePlugin", () => {
       "node_modules/dep/README.md": "[gone](gone.md)\n",
     });
 
-    await symlink("README.md", join(root, "GUIDE.md"));
+    await symlink("skills", join(root, "GUIDE.md"));
 
     try {
       expect(await validatePlugin(root)).toEqual({
-        checked: 10,
+        checked: 9,
         problems: [
           {
             path: "GUIDE.md",
             message:
               "is a symbolic link. Fleet plugins ship plain files, so replace it with the file or folder it points to.",
-          },
-          {
-            path: "GUIDE.md",
-            line: 1,
-            message:
-              "links to gone.md, which does not exist. Fix the path or remove the link.",
-          },
-          {
-            path: "GUIDE.md",
-            line: 1,
-            message:
-              "links to ../out.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
           },
           {
             path: "README.md",
