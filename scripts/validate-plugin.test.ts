@@ -1019,6 +1019,9 @@ describe("variablePaths", () => {
       "        - type: command",
       "          command: env",
       '          args: ["PATH=${CLAUDE_PLUGIN_ROOT}/fm-bin:/usr/bin", tool]',
+      "        - type: command",
+      "          command: pwsh",
+      "          args: [-c, \"& '${CLAUDE_PLUGIN_ROOT}/scripts/fm.ps1'\"]",
       "---",
     ].join("\n");
 
@@ -1267,6 +1270,8 @@ describe("hookCommandPaths", () => {
             hooks: [
               "cat \"${CLAUDE_PLUGIN_ROOT}/notes/\"$'suffix.md'",
               "cat $CLAUDE_PLUGIN_ROOT/notes/plain$'-suffix.md'",
+              String.raw`cat "$CLAUDE_PLUGIN_ROOT/notes/"$'caf\xc3\xa9.md'`,
+              String.raw`cat "$CLAUDE_PLUGIN_ROOT/notes/"$'nul\0.md'`,
               String.raw`cat "$CLAUDE_PLUGIN_ROOT/notes/"$'_\x41_\101_\501_\u0042_\U00000043_\ca_\c?_\t_\q_\'_\\_\x_\U00110000_\e_\?_\"_\a_\b_\f_\n_\r_\v_\E_.md'`,
               [
                 String.raw`cat <<$'E\'F'`,
@@ -1283,6 +1288,8 @@ describe("hookCommandPaths", () => {
     expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
       "/notes/suffix.md",
       "/notes/plain-suffix.md",
+      "/notes/café.md",
+      "/notes/nul",
       "/notes/_A_A_A_B_C_\x01_\x7f_\t_\\q_'_\\_\\x_\\U00110000_\x1b_?_\"_\x07_\b_\f_\n_\r_\v_\x1b_.md",
       "/notes/after-body.md",
     ]);
@@ -1393,6 +1400,10 @@ describe("hookCommandPaths", () => {
               String.raw`printf $'it\'s' && LABEL='x' sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/ansi-then-c.sh'`,
               String.raw`echo \$'it\'s "$CLAUDE_PLUGIN_ROOT/scripts/escaped-ansi.sh"`,
               String.raw`env --split-string="sh -c 'cat \$CLAUDE_PLUGIN_ROOT/scripts/split.sh'"`,
+              String.raw`PATH+=:/usr/bin bash -c 'cat "$CLAUDE_PLUGIN_ROOT/scripts/appended.sh"'`,
+              String.raw`sudo -Eu root sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/bundled.sh'`,
+              String.raw`env -uTRACE sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/attached.sh'`,
+              String.raw`bash -c $'cat "$CLAUDE_PLUGIN_ROOT/scripts/READ\x4dE.md"'`,
             ].map(commandHook),
           },
         ],
@@ -1414,6 +1425,34 @@ describe("hookCommandPaths", () => {
       "/scripts/ansi-then-c.sh",
       "/scripts/escaped-ansi.sh",
       "/scripts/split.sh",
+      "/scripts/appended.sh",
+      "/scripts/bundled.sh",
+      "/scripts/attached.sh",
+      "/scripts/README.md",
+    ]);
+  });
+
+  test("reads PATH entries after a quoted or bundled prefix, and a path past nested defaults", () => {
+    const json = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              '"/usr/bin/env" PATH="$CLAUDE_PLUGIN_ROOT/quoted-env:/usr/bin" printenv PATH',
+              'env -iu TRACE PATH="${CLAUDE_PLUGIN_ROOT}/bundled:/usr/bin" tool',
+              'cat "${FILE:-"${ALT:-${CLAUDE_PLUGIN_ROOT}/notes}/README.md"}"',
+              'cat "${A:-${B:-"${CLAUDE_PLUGIN_ROOT}/notes"}/guide.md}"',
+            ].map(commandHook),
+          },
+        ],
+      },
+    });
+
+    expect(hookCommandPaths(json).map(({ path }) => path)).toEqual([
+      "/quoted-env/",
+      "/bundled/",
+      "/notes/README.md",
+      "/notes/guide.md",
     ]);
   });
 
@@ -1512,6 +1551,31 @@ describe("hookCommandPaths", () => {
                 type: "command",
                 command: "nohup",
                 args: ["PATH=${CLAUDE_PLUGIN_ROOT}/notes/nohup.md", "tool"],
+              },
+              {
+                type: "command",
+                command: "env",
+                args: [
+                  "-iSsh -c 'cat $CLAUDE_PLUGIN_ROOT/notes/bundled-split.md'",
+                ],
+              },
+              {
+                type: "command",
+                command: "pwsh",
+                args: [
+                  "-NoProfile",
+                  "-File",
+                  "${CLAUDE_PLUGIN_ROOT}/scripts/run.ps1",
+                ],
+              },
+              {
+                type: "command",
+                command: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+                args: [
+                  "-NoProfile",
+                  "-Command",
+                  "& '${CLAUDE_PLUGIN_ROOT}/scripts/quoted.ps1'",
+                ],
               },
               {
                 type: "command",
@@ -1644,6 +1708,16 @@ describe("hookCommandPaths", () => {
       {
         path: "/notes/nohup.md",
         knownPath: "/notes/nohup.md",
+        kind: "literal",
+      },
+      {
+        path: "/notes/bundled-split.md",
+        knownPath: "/notes/bundled-split.md",
+        kind: "shell",
+      },
+      {
+        path: "/scripts/run.ps1",
+        knownPath: "/scripts/run.ps1",
         kind: "literal",
       },
       {

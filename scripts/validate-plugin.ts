@@ -627,8 +627,8 @@ interface ShellContext {
   expands: boolean;
   /** What closes each open substitution, group or ${ }, innermost last. */
   closers: string[];
-  /** The quote around the innermost substitution, group or ${ }, or "". */
-  quoteOutside: string;
+  /** The quote around each open substitution, group or ${ }, innermost last. */
+  quotesOutside: string[];
   /** Where the quote the text leaves open starts, or -1. */
   quoteStart: number;
 }
@@ -674,7 +674,7 @@ function assignedList(textBefore: string): string | undefined {
 
   const words = withoutRedirections(
     commandTokens(line.slice(0, assignment.index)),
-  );
+  ).map(withQuotesRemoved);
   // The shell assigns only a NAME= it reads unquoted.
   const isQuoted =
     written.charAt(assignment.index) !== line.charAt(assignment.index);
@@ -785,38 +785,58 @@ const ANSI_C_ESCAPES = new Map([
 const ANSI_C_ESCAPE =
   /\\(?:([0-7]{1,3})|x([\dA-Fa-f]{1,2})|u([\dA-Fa-f]{1,4})|U([\dA-Fa-f]{1,8})|c([^])|([^]))/g;
 
-/** What a $'...' string holds, its escapes decoded as Bash decodes them. */
+/**
+ * What a $'...' string holds, its escapes decoded as Bash decodes them:
+ * an octal or hex escape names a byte, the bytes read as UTF-8, and a NUL
+ * byte ends the string.
+ */
 function ansiCValue(body: string): string {
-  return body.replaceAll(
-    ANSI_C_ESCAPE,
-    (
-      escape,
-      octal?: string,
-      hex?: string,
-      unicode?: string,
-      longUnicode?: string,
-      control?: string,
-      other?: string,
-    ) => {
-      if (control !== undefined) {
-        return control === "?"
-          ? "\x7f"
-          : String.fromCodePoint(control.charCodeAt(0) & 0x1f);
-      }
+  const encoder = new TextEncoder();
+  const bytes: number[] = [];
+  let decoded = 0;
 
-      if (other !== undefined) {
-        return ANSI_C_ESCAPES.get(other) ?? escape;
-      }
+  for (const escape of body.matchAll(ANSI_C_ESCAPE)) {
+    bytes.push(
+      ...encoder.encode(body.slice(decoded, escape.index)),
+      ...escapeBytes(escape, encoder),
+    );
+    decoded = escape.index + escape[0].length;
+  }
 
-      // An octal escape names one byte.
-      const code =
-        octal === undefined
-          ? Number.parseInt(hex ?? unicode ?? longUnicode ?? "", 16)
-          : Number.parseInt(octal, 8) & 0xff;
+  bytes.push(...encoder.encode(body.slice(decoded)));
 
-      return code > 0x10ffff ? escape : String.fromCodePoint(code);
-    },
+  const end = bytes.indexOf(0);
+
+  return new TextDecoder().decode(
+    new Uint8Array(end === -1 ? bytes : bytes.slice(0, end)),
   );
+}
+
+function escapeBytes(
+  [escape, octal, hex, unicode, longUnicode, control, other]: RegExpExecArray,
+  encoder: TextEncoder,
+): Iterable<number> {
+  if (octal !== undefined) {
+    return [Number.parseInt(octal, 8) & 0xff];
+  }
+
+  if (hex !== undefined) {
+    return [Number.parseInt(hex, 16)];
+  }
+
+  if (control !== undefined) {
+    return [control === "?" ? 0x7f : control.charCodeAt(0) & 0x1f];
+  }
+
+  const code = Number.parseInt(unicode ?? longUnicode ?? "", 16);
+  const character =
+    other === undefined
+      ? code > 0x10ffff
+        ? escape
+        : String.fromCodePoint(code)
+      : (ANSI_C_ESCAPES.get(other) ?? escape);
+
+  return encoder.encode(character);
 }
 
 /** The word with its quotes and escapes taken off, as the shell reads it. */
@@ -890,7 +910,7 @@ function shellContextAt(text: string): ShellContext {
     isProse: true,
     expands: false,
     closers: [],
-    quoteOutside: "",
+    quotesOutside: [],
     quoteStart: -1,
   };
   // Each open substitution, group or expansion, with what closes it and the
@@ -989,7 +1009,7 @@ function shellContextAt(text: string): ShellContext {
         !isEscaped(text, index - 1)
           ? ANSI_C
           : char;
-      quoteStart = index;
+      quoteStart = quote === ANSI_C ? index - 1 : index;
     } else if (
       char === "#" &&
       opened?.closer !== "}" &&
@@ -1030,7 +1050,7 @@ function shellContextAt(text: string): ShellContext {
     isProse: false,
     expands: openQuote !== "'",
     closers: outer.map(({ closer }) => closer),
-    quoteOutside: outer.at(-1)?.quote ?? "",
+    quotesOutside: outer.map(({ quote: outside }) => outside),
     quoteStart,
   };
 }
@@ -1040,7 +1060,7 @@ function shellContextAt(text: string): ShellContext {
  * come between them and the command.
  */
 const COMMAND_PREFIX =
-  /^(?:[A-Za-z_]\w*=.*|(?:.*\/)?(?:exec|env|command|nohup|sudo|time)|if|then|elif|else|do|while|until|!|\{)$/;
+  /^(?:[A-Za-z_]\w*\+?=.*|(?:.*\/)?(?:exec|env|command|nohup|sudo|time)|if|then|elif|else|do|while|until|!|\{)$/;
 
 /**
  * A redirection operator, a shell word with its quotes, or a character
@@ -1077,13 +1097,14 @@ function withoutRedirections(tokens: readonly string[]): string[] {
 
 /** A part of a shell word: quoted (a quote left open included), escaped or plain. */
 const WORD_PART =
-  /'([^']*)'?|"((?:[^"\\]|\\[^])*)"?|\\([^])|([^\s'"\\;&|()<>`]+)/gy;
+  /\$'((?:[^'\\]|\\[^])*)'?|'([^']*)'?|"((?:[^"\\]|\\[^])*)"?|\\([^])|((?:(?!\$')[^\s'"\\;&|()<>`])+)/gy;
 
 /** The value of the shell word the text starts with, its quoting taken off. */
 function wordValue(text: string): string {
   return [...text.matchAll(WORD_PART)]
     .map(
-      ([, single, double, escaped, plain]) =>
+      ([, ansiC, single, double, escaped, plain]) =>
+        (ansiC === undefined ? undefined : ansiCValue(ansiC)) ??
         single ??
         (double === undefined ? undefined : withDoubleQuotesTakenOff(double)) ??
         (escaped === "\n" ? "" : escaped) ??
@@ -1115,6 +1136,8 @@ function nestedScript(
 ): { textBefore: string; after: string } | undefined {
   const { openQuote, quoteStart } = shellContextAt(textBefore);
   const partStart = openQuote === "'" || openQuote === '"' ? quoteStart : -1;
+  // A $'...' part reads on with its escapes decoded.
+  const opener = textBefore.startsWith("$'", partStart) ? "$'" : openQuote;
   const head = (
     partStart === -1 ? textBefore : textBefore.slice(0, partStart)
   ).replaceAll("\\\n", "");
@@ -1141,8 +1164,8 @@ function nestedScript(
       : wordValue(`${textBefore.slice(partStart)}$`).slice(0, -1);
 
   return {
-    textBefore: `${joinedValue}${partBefore}`.replace(ENV_SPLIT_FLAG, ""),
-    after: wordValue(partStart === -1 ? after : `${openQuote}${after}`),
+    textBefore: withoutSplitFlag(`${joinedValue}${partBefore}`),
+    after: wordValue(partStart === -1 ? after : `${opener}${after}`),
   };
 }
 
@@ -1345,12 +1368,21 @@ function pathInCode(
     context.closers.length -
     (context.closers.findLastIndex((closer) => closer !== "}") + 1);
   // A quote opened in a default, as in "${FILE:-"<path>"}", closes before
-  // the brace, where the quote around the ${ } holds again.
-  const quoteAfterBrace = context.openQuote === "" ? "" : context.quoteOutside;
-  const joined = Array.from({ length: expansions }).reduce<string>(
-    (text) => withoutClosingBrace(text, context.openQuote, quoteAfterBrace),
-    withContinuationsJoined(element, context.openQuote),
-  );
+  // the brace, where the quote around that ${ } holds again. An unquoted
+  // default reads in the quote around it.
+  let joined = withContinuationsJoined(element, context.openQuote);
+  let quoteInside = context.openQuote;
+
+  for (const quoteOutside of context.quotesOutside
+    .slice(context.quotesOutside.length - expansions)
+    .toReversed()) {
+    joined = withoutClosingBrace(
+      joined,
+      quoteInside,
+      quoteInside === "" ? "" : quoteOutside,
+    );
+    quoteInside = quoteInside === "" ? quoteOutside : quoteInside;
+  }
   // In a shell block, a backtick opens a command substitution unless it
   // closes the one the path sits in.
   const backtickOpens = kind === "shell" && context.closers.at(-1) !== "`";
@@ -1362,7 +1394,7 @@ function pathInCode(
     context.openQuote === '"' ||
     (context.openQuote === "" &&
       context.closers.at(-1) === "`" &&
-      context.quoteOutside === '"');
+      context.quotesOutside.at(-1) === '"');
 
   if (
     isInDoubleQuotes &&
@@ -1928,6 +1960,34 @@ function isPowerShellHook(hook: unknown): boolean {
   return isRecord(hook) && hook["shell"] === "powershell";
 }
 
+/** A PowerShell executable. */
+const POWERSHELL_COMMAND = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/i;
+
+/** A PowerShell option that takes the rest of the line as a script. */
+const POWERSHELL_SCRIPT_OPTION = /^[-/](?:c|cwa|e|ec|com\w*|enc\w*)$/i;
+
+/**
+ * The exec-form arguments PowerShell reads as a script, with quoting of
+ * its own: each one after -Command, -EncodedCommand or their short forms.
+ */
+function powerShellScriptArgs(
+  command: string,
+  commandArgs: readonly unknown[],
+): Set<unknown> {
+  const words: unknown[] = [command, ...commandArgs];
+  const { start } = commandStart(words);
+  const scriptOption = words.findIndex(
+    (word, index) =>
+      index > start && isWordLike(word, POWERSHELL_SCRIPT_OPTION),
+  );
+
+  return new Set(
+    isWordLike(words[start], POWERSHELL_COMMAND) && scriptOption !== -1
+      ? words.slice(scriptOption + 1)
+      : [],
+  );
+}
+
 function commandHookPassages(hook: unknown): Passage[] {
   if (!isRecord(hook) || typeof hook["command"] !== "string") {
     return [];
@@ -1942,19 +2002,23 @@ function commandHookPassages(hook: unknown): Passage[] {
 
   const script = execFormScript(command, args);
   const assignments = execFormAssignments(command, args);
+  const powerShellScript = powerShellScriptArgs(command, args);
 
-  return [command, ...args.filter((arg) => typeof arg === "string")].map(
-    (text, index): Passage => {
-      if (index > 0 && text === script) {
-        return { text: text.replace(ENV_SPLIT_FLAG, ""), kind: "shell" };
-      }
+  return [
+    command,
+    ...args
+      .filter((arg) => typeof arg === "string")
+      .filter((arg) => !powerShellScript.has(arg)),
+  ].map((text, index): Passage => {
+    if (index > 0 && text === script) {
+      return { text: withoutSplitFlag(text), kind: "shell" };
+    }
 
-      return {
-        text,
-        kind: index > 0 && assignments.has(text) ? "assignment" : "literal",
-      };
-    },
-  );
+    return {
+      text,
+      kind: index > 0 && assignments.has(text) ? "assignment" : "literal",
+    };
+  });
 }
 
 /**
@@ -1981,20 +2045,75 @@ function isWordLike(word: unknown, pattern: RegExp): word is string {
   return typeof word === "string" && pattern.test(word);
 }
 
-/** The options of a command prefix that take the next word as their value. */
-const PREFIX_OPTION_WITH_VALUE = new Map([
-  ["env", /^(?:-[uCS]|--(?:unset|chdir|split-string))$/],
-  ["exec", /^-a$/],
-  ["sudo", /^(?:-[CDghprTtUu]|--(?:user|group|chdir|prompt))$/],
-  ["time", /^-[fo]$/],
+/**
+ * The options of a command prefix that take a value: the short ones by
+ * letter, and the long ones by name.
+ */
+const PREFIX_OPTIONS_WITH_VALUE = new Map([
+  ["env", { letters: /[uCS]/, names: /^--(?:unset|chdir|split-string)$/ }],
+  ["exec", { letters: /a/, names: undefined }],
+  [
+    "sudo",
+    { letters: /[CDghprTtUu]/, names: /^--(?:user|group|chdir|prompt)$/ },
+  ],
+  ["time", { letters: /[fo]/, names: undefined }],
 ]);
 
-/** The env option whose value env splits into a command line of its own. */
+/** The env options whose value env splits into a command line of its own. */
 const ENV_SPLIT_STRING = /^(?:-S|--split-string)$/;
-const ENV_SPLIT_STRING_ATTACHED = /^(?:-S.|--split-string=)/;
 
-/** The flag before a command line env -S splits, as written attached to it. */
-const ENV_SPLIT_FLAG = /^(?:-S|--split-string=)/;
+/**
+ * The command line env -S splits, without the flag when the text has it
+ * attached, as in -Ssh or --split-string=sh.
+ */
+function withoutSplitFlag(text: string): string {
+  const valued = text.startsWith("-")
+    ? optionWithValue(text, "env")
+    : undefined;
+
+  return ENV_SPLIT_STRING.test(valued?.option ?? "")
+    ? (valued?.attached ?? text)
+    : text;
+}
+
+/**
+ * The option in a word that takes a value, as the prefix reads it, and the
+ * value written onto it. In a bundle such as -iu, the first option that
+ * takes a value takes the rest of the word, or else the next word.
+ */
+function optionWithValue(
+  word: string,
+  prefix: string,
+): { option: string; attached?: string } | undefined {
+  const options = PREFIX_OPTIONS_WITH_VALUE.get(prefix);
+
+  if (options === undefined) {
+    return undefined;
+  }
+
+  if (word.startsWith("--")) {
+    const [name = "", ...value] = word.split("=");
+
+    if (!options.names?.test(name)) {
+      return undefined;
+    }
+
+    return value.length === 0
+      ? { option: name }
+      : { option: name, attached: value.join("=") };
+  }
+
+  const at = word.slice(1).search(options.letters);
+  const attached = word.slice(at + 2);
+
+  if (at === -1) {
+    return undefined;
+  }
+
+  return attached === ""
+    ? { option: `-${word.charAt(at + 1)}` }
+    : { option: `-${word.charAt(at + 1)}`, attached };
+}
 
 /**
  * Where the command after any prefixes such as env -u NAME starts, or the
@@ -2009,21 +2128,22 @@ function commandStart(words: readonly unknown[]): {
 
   while (isWordLike(prefix, COMMAND_PREFIX)) {
     const name = prefix.replace(/^.*\//, "");
-    const withValue = PREFIX_OPTION_WITH_VALUE.get(name);
     let option = words[++start];
 
     while (isWordLike(option, /^-/)) {
-      if (name === "env" && ENV_SPLIT_STRING.test(option)) {
-        return { start, commandLine: words[start + 1] };
-      }
+      const valued = optionWithValue(option, name);
 
       // An attached command line, as in --split-string='...', reads with
       // its option, which reads as a plain word.
-      if (name === "env" && ENV_SPLIT_STRING_ATTACHED.test(option)) {
-        return { start, commandLine: option };
+      if (name === "env" && ENV_SPLIT_STRING.test(valued?.option ?? "")) {
+        return {
+          start,
+          commandLine:
+            valued?.attached === undefined ? words[start + 1] : option,
+        };
       }
 
-      start += withValue?.test(option) ? 2 : 1;
+      start += valued !== undefined && valued.attached === undefined ? 2 : 1;
       option = words[start];
     }
 
@@ -2157,7 +2277,7 @@ function frontmatterPassages(
           // An exec-form script may be a command line env -S splits.
           return [
             {
-              text: kind === "shell" ? text.replace(ENV_SPLIT_FLAG, "") : text,
+              text: kind === "shell" ? withoutSplitFlag(text) : text,
               kind,
             },
           ];
@@ -2187,6 +2307,10 @@ function frontmatterKind(
   const args = isRecord(holder) ? holder["args"] : undefined;
 
   if (typeof command === "string" && Array.isArray(args)) {
+    if (key === "args" && powerShellScriptArgs(command, args).has(text)) {
+      return undefined;
+    }
+
     if (key === "args" && text === execFormScript(command, args)) {
       return "shell";
     }
