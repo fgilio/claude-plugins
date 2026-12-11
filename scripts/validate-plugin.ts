@@ -472,6 +472,17 @@ export function variablePaths(markdown: string): VariablePath[] {
 }
 
 /**
+ * The paths a file system opens on its way to a path, one per part of it.
+ * A command opens the path as written, so the folder before a ".." has to
+ * exist and stay in the plugin too.
+ */
+function pathSteps(folder: string, path: string): string[] {
+  const parts = path.split("/").filter((part) => part !== "");
+
+  return parts.map((_, index) => join(folder, ...parts.slice(0, index + 1)));
+}
+
+/**
  * Checks each variable path in a skill, agent or command file against the
  * installed plugin. ${CLAUDE_SKILL_DIR} counts in a SKILL.md only, and
  * names a file in that skill's folder. Where a placeholder or glob leaves
@@ -495,24 +506,26 @@ export function variablePathProblems(
 
     const folder =
       variable === "CLAUDE_PLUGIN_ROOT" ? root : join(root, dirname(path));
-    const resolved = join(folder, named);
+    const steps = pathSteps(folder, named);
     const problem = (message: string): PluginProblem[] => [
       { path, line, message: `names \${${variable}}${named}, ${message}` },
     ];
 
-    if (!isInside(root, resolved)) {
+    if (!steps.every((step) => isInside(root, step))) {
       return problem(`${OUTSIDE_PLUGIN}, so move the file in.`);
     }
 
-    if (!isInside(folder, resolved)) {
-      const fromRoot = relative(root, resolved);
+    if (!steps.every((step) => isInside(folder, step))) {
+      const fromRoot = relative(root, join(folder, named));
 
       return problem(
         `which is outside the skill's folder. Name a file elsewhere in the plugin from its root, as \${CLAUDE_PLUGIN_ROOT}${fromRoot === "" ? "" : `/${fromRoot}`}${named.endsWith("/") ? "/" : ""}.`,
       );
     }
 
-    const absent = absence(plugin, join(folder, knownPart(named)));
+    const absent = pathSteps(folder, knownPart(named))
+      .map((step) => absence(plugin, step))
+      .find((reason) => reason !== undefined);
 
     return absent === undefined ? [] : problem(VARIABLE_MESSAGES[absent]);
   });

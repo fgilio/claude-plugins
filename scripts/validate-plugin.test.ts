@@ -565,6 +565,40 @@ describe("variablePathProblems", () => {
     }
   });
 
+  test("checks each folder on the way, since a command opens the path as written", async () => {
+    const repository = await gitRepo(PLUGIN);
+    const path = "skills/demo/SKILL.md";
+
+    try {
+      expect(
+        variablePathProblems(
+          installedPlugin(join(repository, "plugin")),
+          path,
+          [
+            "Read ${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md.",
+            "Read ${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md.",
+            "Run ${CLAUDE_SKILL_DIR}/scripts/../scripts/run.sh.",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        {
+          path,
+          line: 1,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/gone/../references/guide.md, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path,
+          line: 2,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/../plugin/references/guide.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in.",
+        },
+      ]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
+
   test("reads ${CLAUDE_SKILL_DIR} in a SKILL.md only", async () => {
     const repository = await gitRepo(PLUGIN);
 
