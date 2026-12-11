@@ -93,7 +93,16 @@ const OUTSIDE_PLUGIN =
 
 const LEFT_OUT = "which git leaves out of the plugin";
 
-const COMPONENT_KEYS = ["skills", "agents", "commands"];
+/**
+ * Where Claude Code finds each component when no manifest key moves it,
+ * the only place these checks read.
+ */
+const COMPONENT_HOMES: Record<string, string> = {
+  skills: "the default skills/ folder",
+  agents: "the default agents/ folder",
+  commands: "the default commands/ folder",
+  hooks: "hooks/hooks.json",
+};
 
 const SKILL_FILE = /^skills\/[^/]+\/SKILL\.md$/;
 
@@ -277,6 +286,16 @@ export function installedPlugin(root: string): InstalledPlugin {
   const files = new Set<string>();
   const folders = new Set([""]);
   const links = new Set<string>();
+  const folderLinks = new Map<string, boolean>();
+  const isLinkAt = (folder: string) => {
+    const isLink =
+      folderLinks.get(folder) ??
+      entryAt(join(root, folder))?.isSymbolicLink() === true;
+
+    folderLinks.set(folder, isLink);
+
+    return isLink;
+  };
 
   for (const file of pathsGitWouldCommit(root, ["."])) {
     const ancestors: string[] = [];
@@ -285,9 +304,9 @@ export function installedPlugin(root: string): InstalledPlugin {
       ancestors.push(folder);
     }
 
-    // git still lists the files of a folder since replaced by a link, which
-    // symbolicLinkProblems reports. They open through the link.
-    if (ancestors.some((folder) => links.has(folder))) {
+    // git still lists the files of a folder since replaced by a link, even
+    // an ignored one. They open through the link.
+    if (ancestors.some((folder) => isLinkAt(folder))) {
       continue;
     }
 
@@ -1285,10 +1304,12 @@ function fleetPluginProblems(
           `sets version${subject} to ${JSON.stringify(entry["version"])}. Remove it: fleet plugins leave version out, so each merge to main reaches users.`,
         ]
       : []),
-    ...COMPONENT_KEYS.filter((key) => key in entry).map(
-      (key) =>
-        `sets ${key}${subject}. Remove it and keep ${key} in the default ${key}/ folder, the only one the fleet checks read.`,
-    ),
+    ...Object.entries(COMPONENT_HOMES)
+      .filter(([key]) => key in entry)
+      .map(
+        ([key, home]) =>
+          `sets ${key}${subject}. Remove it and keep ${key} in ${home}, the only one the fleet checks read.`,
+      ),
   ];
 }
 

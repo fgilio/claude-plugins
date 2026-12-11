@@ -854,6 +854,30 @@ describe("hookPathProblems", () => {
   });
 });
 
+describe("installedPlugin under an ignored link", () => {
+  test("skips a tracked file under a folder since replaced by an ignored link", async () => {
+    const root = await gitRepo({
+      ".gitignore": "",
+      "docs/guide.md": "",
+      "other/guide.md": "",
+    });
+
+    Bun.spawnSync(["git", "add", "."], { cwd: root });
+    await rm(join(root, "docs"), { recursive: true });
+    await symlink("other", join(root, "docs"));
+    await Bun.write(join(root, ".gitignore"), "docs\n");
+
+    try {
+      expect([...installedPlugin(root).files]).toEqual([
+        ".gitignore",
+        "other/guide.md",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("validatePlugin under a link", () => {
   test("reads no file through a folder since replaced by a link", async () => {
     const root = await gitRepo({
@@ -1191,15 +1215,16 @@ describe("manifestProblems", () => {
     expect(manifestProblems("{")).toEqual([]);
   });
 
-  test("flags a component folder other than the default", () => {
+  test("flags a component folder or hooks file other than the default", () => {
     expect(
       manifestProblems(
-        '{"name": "demo", "skills": ["./extra/"], "agents": ["./a.md"], "commands": "./c/"}',
+        '{"name": "demo", "skills": ["./extra/"], "agents": ["./a.md"], "commands": "./c/", "hooks": "./more.json"}',
       ),
     ).toEqual([
       "sets skills. Remove it and keep skills in the default skills/ folder, the only one the fleet checks read.",
       "sets agents. Remove it and keep agents in the default agents/ folder, the only one the fleet checks read.",
       "sets commands. Remove it and keep commands in the default commands/ folder, the only one the fleet checks read.",
+      "sets hooks. Remove it and keep hooks in hooks/hooks.json, the only one the fleet checks read.",
     ]);
   });
 });
