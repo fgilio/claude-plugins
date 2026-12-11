@@ -607,14 +607,27 @@ interface ShellContext {
   closers: string[];
   /** The quote around the innermost substitution, group or ${ }, or "". */
   quoteOutside: string;
+  /** Where the quote the text leaves open starts, or -1. */
+  quoteStart: number;
 }
 
 /**
- * The start of an element in a PATH-like assignment, as in PATH= or
- * export CLASSPATH="lib:, where ":" separates the folders.
+ * A PATH-style assignment up to the text's end, as in PATH= or
+ * export CLASSPATH="lib:, where ":" separates the entries. The value so far
+ * is one shell word, quoted parts included.
  */
-const PATH_LIST_ELEMENT =
-  /(?:^|[\s;&|(])(?:export\s+)?[A-Za-z_]*PATH=["']?(?:[^\s;&|:]*:)*$/;
+const PATH_LIST =
+  /(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]*PATH)=(?:[^\s;&|"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')*(?:"(?:[^"\\]|\\.)*|'[^']*)?$/;
+
+/** The lists whose entries are folders, where a file never counts. */
+const FOLDER_LISTS = new Set([
+  "PATH",
+  "MANPATH",
+  "INFOPATH",
+  "LD_LIBRARY_PATH",
+  "DYLD_LIBRARY_PATH",
+  "PKG_CONFIG_PATH",
+]);
 
 /** A case statement's opening, up to "in". */
 const CASE =
@@ -732,12 +745,14 @@ function shellContextAt(text: string): ShellContext {
     expands: false,
     closers: [],
     quoteOutside: "",
+    quoteStart: -1,
   };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
-  const outer: { closer: string; quote: string }[] = [];
+  const outer: { closer: string; quote: string; quoteStart: number }[] = [];
   const heredocs: Heredoc[] = [];
   let quote = "";
+  let quoteStart = -1;
 
   for (let index = 0; index < text.length; index++) {
     const char = text.charAt(index);
@@ -760,19 +775,19 @@ function shellContextAt(text: string): ShellContext {
 
       index = end + 1;
     } else if (char === "$" && text.charAt(index + 1) === "(") {
-      outer.push({ closer: ")", quote });
+      outer.push({ closer: ")", quote, quoteStart });
       quote = "";
       index++;
     } else if (char === "$" && text.charAt(index + 1) === "{") {
-      outer.push({ closer: "}", quote });
+      outer.push({ closer: "}", quote, quoteStart });
       quote = "";
       index++;
     } else if (char === "}" && quote === "" && opened?.closer === "}") {
-      quote = outer.pop()?.quote ?? "";
+      ({ quote, quoteStart } = outer.pop() ?? { quote: "", quoteStart: -1 });
     } else if (char === "`" && quote === "" && opened?.closer === "`") {
-      quote = outer.pop()?.quote ?? "";
+      ({ quote, quoteStart } = outer.pop() ?? { quote: "", quoteStart: -1 });
     } else if (char === "`") {
-      outer.push({ closer: "`", quote });
+      outer.push({ closer: "`", quote, quoteStart });
       quote = "";
     } else if (quote === '"') {
       quote = char === '"' ? "" : quote;
@@ -808,17 +823,18 @@ function shellContextAt(text: string): ShellContext {
     } else if (startsAt(CASE, text, index)) {
       // A pattern's ")" inside a case closes nothing, so the case closes at
       // esac.
-      outer.push({ closer: "esac", quote });
+      outer.push({ closer: "esac", quote, quoteStart });
       index += 3;
     } else if (opened?.closer === "esac" && startsAt(ESAC, text, index)) {
       outer.pop();
       index += 3;
     } else if (char === "(" && outer.length > 0) {
-      outer.push({ closer: ")", quote });
+      outer.push({ closer: ")", quote, quoteStart });
     } else if (char === ")" && opened?.closer === ")") {
-      quote = outer.pop()?.quote ?? "";
+      ({ quote, quoteStart } = outer.pop() ?? { quote: "", quoteStart: -1 });
     } else if (char === '"' || char === "'") {
       quote = char;
+      quoteStart = index;
     } else if (
       char === "#" &&
       opened?.closer !== "}" &&
@@ -858,6 +874,55 @@ function shellContextAt(text: string): ShellContext {
     expands: quote !== "'",
     closers: outer.map(({ closer }) => closer),
     quoteOutside: outer.at(-1)?.quote ?? "",
+    quoteStart,
+  };
+}
+
+/** Words a command can run another command after, such as env or exec. */
+const COMMAND_PREFIX = /^(?:\w+=\S*|exec|env|command|nohup|sudo|time)$/;
+
+/** What stands in for the operand a shell's -c script would be. */
+const SCRIPT_MARK = "\uE004";
+
+/**
+ * The text around a variable inside a quoted -c script for another shell,
+ * as in bash -c '<script>', with the quoting taken off. That script reads
+ * as a script of its own.
+ */
+function nestedScript(
+  textBefore: string,
+  after: string,
+): { textBefore: string; after: string } | undefined {
+  const { openQuote, quoteStart } = shellContextAt(textBefore);
+
+  if (openQuote !== "'" && openQuote !== '"') {
+    return undefined;
+  }
+
+  const words = (
+    textBefore
+      .slice(0, quoteStart)
+      .split(/[;&|(`\n]/)
+      .at(-1) ?? ""
+  )
+    .trim()
+    .split(/\s+/);
+  const start = words.findIndex((word) => !COMMAND_PREFIX.test(word));
+  const [shell = "", ...args] = start === -1 ? [] : words.slice(start);
+
+  if (execFormScript(shell, [...args, SCRIPT_MARK]) !== SCRIPT_MARK) {
+    return undefined;
+  }
+
+  const isDouble = openQuote === '"';
+  const unquoted = (text: string) =>
+    isDouble ? text.replace(ESCAPE_IN_DOUBLE_QUOTES, "$1") : text;
+  const rest =
+    (isDouble ? /^(?:[^"\\]|\\.)*/ : /^[^']*/).exec(after)?.[0] ?? "";
+
+  return {
+    textBefore: unquoted(textBefore.slice(quoteStart + 1)),
+    after: unquoted(rest),
   };
 }
 
@@ -1024,16 +1089,20 @@ function pathInCode(
     return pathInText(textBefore, after);
   }
 
+  const script = nestedScript(textBefore, after);
+
+  if (script !== undefined) {
+    return pathInCode(script.textBefore, script.after, "shell");
+  }
+
   const quote =
     context.quote !== "" && (previous === '"' || previous === "'")
       ? previous
       : context.quote;
-  // A PATH-like assignment lists folders, each up to the next ":", which
+  // A PATH-style assignment lists entries, each up to the next ":", which
   // closes the quote it leaves open.
-  const listed =
-    kind === "shell" && PATH_LIST_ELEMENT.test(textBefore)
-      ? after.split(":")[0]
-      : undefined;
+  const list = kind === "shell" ? PATH_LIST.exec(textBefore)?.[1] : undefined;
+  const listed = list === undefined ? undefined : after.split(":")[0];
   const element =
     listed === undefined
       ? after
@@ -1084,7 +1153,17 @@ function pathInCode(
       ? shellWord(joined, kind, backtickOpens)
       : quoted;
 
-  return word.path.startsWith("/") ? word : undefined;
+  if (!word.path.startsWith("/")) {
+    return undefined;
+  }
+
+  return FOLDER_LISTS.has(list ?? "") && !word.path.endsWith("/")
+    ? {
+        path: `${word.path}/`,
+        knownPath:
+          word.knownPath === word.path ? `${word.path}/` : word.knownPath,
+      }
+    : word;
 }
 
 /** Each reader takes the text before a variable and the text after it. */
@@ -1278,7 +1357,7 @@ function logicalLineStart(text: string, index: number): number {
  * the next line.
  */
 const REFERENCE_DEFINITION =
-  /(?:^|\n) {0,3}\[(?:[^\]\\]|\\.)+\]:[ \t]*(?:\n[ \t]*)?$/;
+  /(?:^|\n)(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)])(?=[ \t]))*[ \t]*\[(?:[^\]\\]|\\.)+\]:[ \t]*(?:\n[ \t>]*)?$/;
 
 /**
  * The path a variable the parser drops names, such as one in a link
@@ -1347,7 +1426,12 @@ function reachesCommand(
     return false;
   }
 
-  return shellContextAt(textBefore).expands;
+  // The shell a -c script runs in expands the variable itself.
+  const script = nestedScript(textBefore, "");
+
+  return script === undefined
+    ? shellContextAt(textBefore).expands
+    : reachesCommand(variable, kind, script.textBefore);
 }
 
 /**
@@ -1580,20 +1664,29 @@ const SHELL_COMMAND = /(?:^|\/)(?:ba|da|k|z)?sh$/;
 const LONG_OPTION_WITH_VALUE = /^--(?:rcfile|init-file)$/;
 
 /**
- * The script an exec-form hook hands a shell after -c, if it does. Options
- * end at "--" or at the first operand, such as a script file, and any -c
- * past them is an argument of that script.
+ * The script an exec-form hook hands a shell with -c, if it does: the
+ * first operand, or the one after "--". Any -c past the options is an
+ * argument of the script.
  */
 function execFormScript(command: string, args: unknown[]): string | undefined {
   if (!SHELL_COMMAND.test(command)) {
     return undefined;
   }
 
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
+  let takesScript = false;
 
-    if (typeof arg !== "string" || arg === "--" || !/^[-+]/.test(arg)) {
+  for (let index = 0; index < args.length; index++) {
+    const arg: unknown = args[index];
+
+    if (typeof arg !== "string") {
       return undefined;
+    }
+
+    // The first operand, or the one after "--", is the script.
+    if (arg === "--" || !/^[-+]/.test(arg)) {
+      const script: unknown = arg === "--" ? args[index + 1] : arg;
+
+      return takesScript && typeof script === "string" ? script : undefined;
     }
 
     if (arg.startsWith("--")) {
@@ -1601,17 +1694,9 @@ function execFormScript(command: string, args: unknown[]): string | undefined {
       continue;
     }
 
-    // In a bundle such as -euo pipefail, each o or O takes the next value,
-    // and the script follows them.
-    const values = arg.replaceAll(/[^oO]/g, "").length;
-
-    if (arg.startsWith("-") && arg.includes("c")) {
-      const script: unknown = args[index + values + 1];
-
-      return typeof script === "string" ? script : undefined;
-    }
-
-    index += values;
+    // In a bundle such as -euo pipefail, each o or O takes the next value.
+    takesScript ||= arg.startsWith("-") && arg.includes("c");
+    index += arg.replaceAll(/[^oO]/g, "").length;
   }
 
   return undefined;

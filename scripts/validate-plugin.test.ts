@@ -691,6 +691,11 @@ describe("variablePaths", () => {
       "text \\",
       "EOF",
       "cat ${CLAUDE_PLUGIN_ROOT}/after-quoted.md,old",
+      "bash -c 'wc -c ${CLAUDE_PLUGIN_ROOT}/notes/nested-c.md && true'",
+      'env DEBUG=1 bash -lc "cat \\"${CLAUDE_PLUGIN_ROOT}/notes/env file.md\\" | wc"',
+      "env DEBUG=1 sh -c 'wc -c ${CLAUDE_PLUGIN_ROOT}/notes/prefixed.md && true'",
+      'PATH="/opt/My Tools:${CLAUDE_PLUGIN_ROOT}/later-bin:$PATH"',
+      "CLASSPATH=${CLAUDE_PLUGIN_ROOT}/lib/tool.jar:. java Main",
       "```",
       "```console",
       "$ echo 'start'",
@@ -728,16 +733,21 @@ describe("variablePaths", () => {
       { path: "/notes/four.md", line: 42 },
       { path: "/notes/single", line: 44 },
       { path: "/notes/doublejoined.md", line: 46 },
-      { path: "/bin", line: 48 },
-      { path: "/sbin", line: 49 },
-      { path: "/my tools", line: 50 },
+      { path: "/bin/", line: 48 },
+      { path: "/sbin/", line: 49 },
+      { path: "/my tools/", line: 50 },
       { path: "/notes/continued.md", line: 54 },
       { path: "/notes/tick file.md", line: 56 },
       { path: "/after-quoted.md,old", line: 60 },
-      { path: "/notes/found.md", line: 65 },
-      { path: "/notes/prompted.md,old", line: 66 },
-      { path: "/notes/pct.md", line: 67 },
-      { path: "/scripts/run.sh", line: 68 },
+      { path: "/notes/nested-c.md", line: 61 },
+      { path: "/notes/env file.md", line: 62 },
+      { path: "/notes/prefixed.md", line: 63 },
+      { path: "/later-bin/", line: 64 },
+      { path: "/lib/tool.jar", line: 65 },
+      { path: "/notes/found.md", line: 70 },
+      { path: "/notes/prompted.md,old", line: 71 },
+      { path: "/notes/pct.md", line: 72 },
+      { path: "/scripts/run.sh", line: 73 },
     ]);
   });
 
@@ -1015,6 +1025,15 @@ describe("variablePaths", () => {
         "<https://example.com/?file=${CLAUDE_PLUGIN_ROOT}/missing.md>",
       ),
     ).toEqual([]);
+    expect(
+      variablePaths(
+        [
+          "> [config]: https://example.com/?file=${CLAUDE_PLUGIN_ROOT}/sample.json",
+          "",
+          "- [item]: ${CLAUDE_PLUGIN_ROOT}/listed.md",
+        ].join("\n"),
+      ).map(({ path, kind }) => ({ path, kind })),
+    ).toEqual([{ path: "/listed.md", kind: "link" }]);
   });
 });
 
@@ -1101,6 +1120,7 @@ describe("hookPathProblems", () => {
                 commandHook("DOLLAR{CLAUDE_PLUGIN_ROOT}/scripts/escaped.sh"),
                 commandHook('"$CLAUDE_PLUGIN_ROOT/scripts/bare.sh"'),
                 commandHook("echo '$CLAUDE_PLUGIN_ROOT/quoted.sh'"),
+                commandHook("sh -c 'cat $CLAUDE_PLUGIN_ROOT/scripts/inner.sh'"),
               ],
             },
           ],
@@ -1137,6 +1157,12 @@ describe("hookPathProblems", () => {
           line: 34,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/scripts/bare.sh, which does not exist. Fix the path or remove it.",
+        },
+        {
+          path: "hooks/hooks.json",
+          line: 42,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/scripts/inner.sh, which does not exist. Fix the path or remove it.",
         },
       ]);
     } finally {
@@ -1195,6 +1221,11 @@ describe("hookCommandPaths", () => {
                   "-c",
                   "${CLAUDE_PLUGIN_ROOT}/notes/operand file.md",
                 ],
+              },
+              {
+                type: "command",
+                command: "bash",
+                args: ["-c", "--", "cat $CLAUDE_PLUGIN_ROOT/notes/dashes.md"],
               },
               {
                 type: "command",
@@ -1268,6 +1299,11 @@ describe("hookCommandPaths", () => {
         path: "/notes/operand file.md",
         knownPath: "/notes/operand file.md",
         kind: "literal",
+      },
+      {
+        path: "/notes/dashes.md",
+        knownPath: "/notes/dashes.md",
+        kind: "shell",
       },
       {
         path: "/notes/bundle file.md",
