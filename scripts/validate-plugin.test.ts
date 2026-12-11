@@ -8,6 +8,7 @@ import {
   brokenLinkTargets,
   frontmatterProblems,
   hooksProblems,
+  installedPlugin,
   linkProblems,
   linkTargets,
   main,
@@ -211,7 +212,9 @@ describe("brokenLinkTargets", () => {
         "```",
       ].join("\n");
 
-      expect(brokenLinkTargets(root, "docs/guide.md", markdown)).toEqual([
+      expect(
+        brokenLinkTargets(installedPlugin(root), "docs/guide.md", markdown),
+      ).toEqual([
         { target: "gone.md", line: 4, problem: "missing" },
         { target: "/img/logo.png", line: 4, problem: "missing" },
       ]);
@@ -235,15 +238,46 @@ describe("brokenLinkTargets", () => {
         "[variable](${CLAUDE_PLUGIN_ROOT}/references/gone.md)",
       ].join("\n");
 
-      expect(brokenLinkTargets(root, "skills/demo/SKILL.md", markdown)).toEqual(
-        [
-          { target: "../../../shared/notes.md", line: 1, problem: "outside" },
-          { target: "/../shared/notes.md", line: 2, problem: "outside" },
-          { target: "../../../shared/gone.md", line: 2, problem: "outside" },
-        ],
-      );
+      expect(
+        brokenLinkTargets(
+          installedPlugin(root),
+          "skills/demo/SKILL.md",
+          markdown,
+        ),
+      ).toEqual([
+        { target: "../../../shared/notes.md", line: 1, problem: "outside" },
+        { target: "/../shared/notes.md", line: 2, problem: "outside" },
+        { target: "../../../shared/gone.md", line: 2, problem: "outside" },
+      ]);
     } finally {
       await rm(repository, { recursive: true, force: true });
+    }
+  });
+
+  test("checks a variable link where Claude Code does not substitute the variable", async () => {
+    const root = await gitRepo({
+      "README.md": "",
+      "agents/reviewer.md": "",
+      "skills/demo/SKILL.md": "",
+    });
+    const markdown =
+      "[root](${CLAUDE_PLUGIN_ROOT}/gone.md) [skill](${CLAUDE_SKILL_DIR}/gone.md)";
+
+    try {
+      const plugin = installedPlugin(root);
+      const targetsIn = (path: string) =>
+        brokenLinkTargets(plugin, path, markdown).map(({ target }) => target);
+
+      expect(targetsIn("README.md")).toEqual([
+        "${CLAUDE_PLUGIN_ROOT}/gone.md",
+        "${CLAUDE_SKILL_DIR}/gone.md",
+      ]);
+      expect(targetsIn("agents/reviewer.md")).toEqual([
+        "${CLAUDE_SKILL_DIR}/gone.md",
+      ]);
+      expect(targetsIn("skills/demo/SKILL.md")).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
@@ -254,7 +288,11 @@ describe("linkProblems", () => {
 
     try {
       expect(
-        linkProblems(root, "README.md", "[gone](gone.md)\n\n[out](../x.md)\n"),
+        linkProblems(
+          installedPlugin(root),
+          "README.md",
+          "[gone](gone.md)\n\n[out](../x.md)\n",
+        ),
       ).toEqual([
         {
           path: "README.md",
@@ -267,6 +305,33 @@ describe("linkProblems", () => {
           line: 3,
           message:
             "links to ../x.md, which is outside the plugin. An installed plugin holds only the files under its root, so move the file in or link to its URL.",
+        },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("names a file git leaves out of the plugin", async () => {
+    const root = await gitRepo({
+      ".gitignore": "notes.local.md\n",
+      "README.md": "",
+      "notes.local.md": "",
+    });
+
+    try {
+      expect(
+        linkProblems(
+          installedPlugin(root),
+          "README.md",
+          "[notes](notes.local.md)",
+        ),
+      ).toEqual([
+        {
+          path: "README.md",
+          line: 1,
+          message:
+            "links to notes.local.md, which git leaves out of the plugin. Commit the file, fix the path or remove the link.",
         },
       ]);
     } finally {
@@ -343,6 +408,61 @@ describe("variablePaths", () => {
       { variable: "CLAUDE_PLUGIN_ROOT", path: "/references/*.md", line: 3 },
     ]);
   });
+
+  test("reads a quoted path to its closing quote, spaces included", () => {
+    const markdown = [
+      "---",
+      "allowed-tools: Bash('${CLAUDE_SKILL_DIR}/scripts/render chart.sh' *)",
+      "---",
+      "",
+      'Run `"${CLAUDE_SKILL_DIR}/scripts/render chart.sh" <csv>`, or',
+      '`"${CLAUDE_PLUGIN_ROOT}"/scripts/format.sh` with the variable quoted on its own.',
+      'A quote that never closes: "${CLAUDE_PLUGIN_ROOT}/references/guide.md is read to the space.',
+    ].join("\n");
+
+    expect(variablePaths(markdown)).toEqual([
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/scripts/render chart.sh",
+        line: 2,
+      },
+      {
+        variable: "CLAUDE_SKILL_DIR",
+        path: "/scripts/render chart.sh",
+        line: 5,
+      },
+      { variable: "CLAUDE_PLUGIN_ROOT", path: "/scripts/format.sh", line: 6 },
+      {
+        variable: "CLAUDE_PLUGIN_ROOT",
+        path: "/references/guide.md",
+        line: 7,
+      },
+    ]);
+  });
+});
+
+describe("installedPlugin", () => {
+  test("holds the files a commit could carry and their folders, never an ignored file or a nested checkout", async () => {
+    const root = await gitRepo({
+      ".gitignore": "*.local.md\n",
+      "references/guide.md": "",
+      "references/notes.local.md": "",
+      ".fleet/scripts/validate-plugin.ts": "",
+    });
+
+    Bun.spawnSync(["git", "init", "--quiet"], { cwd: join(root, ".fleet") });
+
+    try {
+      expect([...installedPlugin(root).shipped].toSorted()).toEqual([
+        "",
+        ".gitignore",
+        "references",
+        "references/guide.md",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("variablePathProblems", () => {
@@ -366,7 +486,7 @@ describe("variablePathProblems", () => {
 
       expect(
         variablePathProblems(
-          join(repository, "plugin"),
+          installedPlugin(join(repository, "plugin")),
           "skills/demo/SKILL.md",
           markdown,
         ),
@@ -397,7 +517,11 @@ describe("variablePathProblems", () => {
       const missing = "which does not exist. Fix the path or remove it.";
 
       expect(
-        variablePathProblems(join(repository, "plugin"), path, markdown),
+        variablePathProblems(
+          installedPlugin(join(repository, "plugin")),
+          path,
+          markdown,
+        ),
       ).toEqual([
         {
           path,
@@ -447,7 +571,7 @@ describe("variablePathProblems", () => {
     try {
       expect(
         variablePathProblems(
-          join(repository, "plugin"),
+          installedPlugin(join(repository, "plugin")),
           "agents/reviewer.md",
           "Read ${CLAUDE_SKILL_DIR}/gone.md and ${CLAUDE_PLUGIN_ROOT}/gone.md.",
         ),
@@ -457,6 +581,33 @@ describe("variablePathProblems", () => {
           line: 1,
           message:
             "names ${CLAUDE_PLUGIN_ROOT}/gone.md, which does not exist. Fix the path or remove it.",
+        },
+      ]);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
+
+  test("names a path git leaves out of the plugin", async () => {
+    const repository = await gitRepo({
+      ...PLUGIN,
+      "plugin/.gitignore": "*.local.md\n",
+      "plugin/references/notes.local.md": "",
+    });
+
+    try {
+      expect(
+        variablePathProblems(
+          installedPlugin(join(repository, "plugin")),
+          "commands/release.md",
+          "Read ${CLAUDE_PLUGIN_ROOT}/references/notes.local.md.",
+        ),
+      ).toEqual([
+        {
+          path: "commands/release.md",
+          line: 1,
+          message:
+            "names ${CLAUDE_PLUGIN_ROOT}/references/notes.local.md, which git leaves out of the plugin. Commit the file, fix the path or remove it.",
         },
       ]);
     } finally {
@@ -478,6 +629,18 @@ describe("manifestProblems", () => {
 
   test("leaves a file that does not parse to validate-json", () => {
     expect(manifestProblems("{")).toEqual([]);
+  });
+
+  test("flags a component folder other than the default", () => {
+    expect(
+      manifestProblems(
+        '{"name": "demo", "skills": ["./extra/"], "agents": ["./a.md"], "commands": "./c/"}',
+      ),
+    ).toEqual([
+      "sets skills. Remove it and keep skills in the default skills/ folder, the only one the fleet checks read.",
+      "sets agents. Remove it and keep agents in the default agents/ folder, the only one the fleet checks read.",
+      "sets commands. Remove it and keep commands in the default commands/ folder, the only one the fleet checks read.",
+    ]);
   });
 });
 
@@ -621,7 +784,7 @@ describe("malformed percent escapes", () => {
     try {
       expect(
         brokenLinkTargets(
-          root,
+          installedPlugin(root),
           "README.md",
           "[50%](docs/50%.md) [half](docs/50%25%20off.md)",
         ),
