@@ -680,6 +680,17 @@ describe("variablePaths", () => {
       'joined.md"',
       'PATH="${CLAUDE_PLUGIN_ROOT}/bin:/usr/bin" tool',
       "export PATH=$HOME/x:${CLAUDE_PLUGIN_ROOT}/sbin:$PATH",
+      'export PATH="${CLAUDE_PLUGIN_ROOT}/my tools:$PATH"',
+      "cat <<EOF",
+      "text \\",
+      "EOF",
+      "It's ${CLAUDE_PLUGIN_ROOT}/notes/continued.md.",
+      "EOF",
+      'echo "`cat \\"${CLAUDE_PLUGIN_ROOT}/notes/tick file.md\\"`"',
+      "cat <<'EOF'",
+      "text \\",
+      "EOF",
+      "cat ${CLAUDE_PLUGIN_ROOT}/after-quoted.md,old",
       "```",
       "```console",
       "$ echo 'start'",
@@ -719,10 +730,14 @@ describe("variablePaths", () => {
       { path: "/notes/doublejoined.md", line: 46 },
       { path: "/bin", line: 48 },
       { path: "/sbin", line: 49 },
-      { path: "/notes/found.md", line: 54 },
-      { path: "/notes/prompted.md,old", line: 55 },
-      { path: "/notes/pct.md", line: 56 },
-      { path: "/scripts/run.sh", line: 57 },
+      { path: "/my tools", line: 50 },
+      { path: "/notes/continued.md", line: 54 },
+      { path: "/notes/tick file.md", line: 56 },
+      { path: "/after-quoted.md,old", line: 60 },
+      { path: "/notes/found.md", line: 65 },
+      { path: "/notes/prompted.md,old", line: 66 },
+      { path: "/notes/pct.md", line: 67 },
+      { path: "/scripts/run.sh", line: 68 },
     ]);
   });
 
@@ -995,6 +1010,11 @@ describe("variablePaths", () => {
       { path: "/escaped.md", line: 1 },
       { path: "/unused.md", line: 3 },
     ]);
+    expect(
+      variablePaths(
+        "<https://example.com/?file=${CLAUDE_PLUGIN_ROOT}/missing.md>",
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -1180,6 +1200,19 @@ describe("hookCommandPaths", () => {
                 type: "command",
                 command: "bash",
                 args: [
+                  "-euo",
+                  "pipefail",
+                  "--rcfile",
+                  "rc",
+                  "--norc",
+                  "-c",
+                  'cat "${CLAUDE_PLUGIN_ROOT}/notes/bundle file.md" more',
+                ],
+              },
+              {
+                type: "command",
+                command: "bash",
+                args: [
                   "--",
                   "-c",
                   "${CLAUDE_PLUGIN_ROOT}/notes/dashes file.md",
@@ -1235,6 +1268,11 @@ describe("hookCommandPaths", () => {
         path: "/notes/operand file.md",
         knownPath: "/notes/operand file.md",
         kind: "literal",
+      },
+      {
+        path: "/notes/bundle file.md",
+        knownPath: "/notes/bundle file.md",
+        kind: "shell",
       },
       {
         path: "/notes/dashes file.md",

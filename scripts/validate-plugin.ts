@@ -605,6 +605,8 @@ interface ShellContext {
   expands: boolean;
   /** What closes each open substitution, group or ${ }, innermost last. */
   closers: string[];
+  /** The quote around the innermost substitution, group or ${ }, or "". */
+  quoteOutside: string;
 }
 
 /**
@@ -693,13 +695,18 @@ function heredocBodiesEnd(
     const bodyStart = lineStart;
 
     for (;;) {
-      const lineEnd = text.indexOf("\n", lineStart);
+      let lineEnd = text.indexOf("\n", lineStart);
+
+      // An unquoted body joins a line its backslash continues first.
+      while (heredoc.expands && lineEnd !== -1 && isEscaped(text, lineEnd)) {
+        lineEnd = text.indexOf("\n", lineEnd + 1);
+      }
 
       if (lineEnd === -1) {
         return { end: bodyStart, open: heredoc };
       }
 
-      const line = text.slice(lineStart, lineEnd);
+      const line = text.slice(lineStart, lineEnd).replaceAll("\\\n", "");
 
       lineStart = lineEnd + 1;
 
@@ -724,6 +731,7 @@ function shellContextAt(text: string): ShellContext {
     isProse: true,
     expands: false,
     closers: [],
+    quoteOutside: "",
   };
   // Each open substitution, group or expansion, with what closes it and the
   // quote to return to.
@@ -849,6 +857,7 @@ function shellContextAt(text: string): ShellContext {
     isProse: false,
     expands: quote !== "'",
     closers: outer.map(({ closer }) => closer),
+    quoteOutside: outer.at(-1)?.quote ?? "",
   };
 }
 
@@ -1019,11 +1028,16 @@ function pathInCode(
     context.quote !== "" && (previous === '"' || previous === "'")
       ? previous
       : context.quote;
-  // A PATH-like assignment lists folders, each up to the next ":".
-  const element =
+  // A PATH-like assignment lists folders, each up to the next ":", which
+  // closes the quote it leaves open.
+  const listed =
     kind === "shell" && PATH_LIST_ELEMENT.test(textBefore)
-      ? (after.split(":")[0] ?? "")
-      : after;
+      ? after.split(":")[0]
+      : undefined;
+  const element =
+    listed === undefined
+      ? after
+      : `${listed}${shellContextAt(`${textBefore}${listed}`).openQuote}`;
   // The word goes on past the closing brace of each ${ } around the path.
   const expansions =
     context.closers.length -
@@ -1037,9 +1051,16 @@ function pathInCode(
   const backtickOpens = kind === "shell" && context.closers.at(-1) !== "`";
 
   // In "...", an escaped quote opens a quote of a nested command, as in
-  // bash -c "cat \"<path>\"", so the outer quoting comes off first.
+  // bash -c "cat \"<path>\"" or "`cat \"<path>\"`", so the outer quoting
+  // comes off first.
+  const isInDoubleQuotes =
+    context.openQuote === '"' ||
+    (context.openQuote === "" &&
+      context.closers.at(-1) === "`" &&
+      context.quoteOutside === '"');
+
   if (
-    context.openQuote === '"' &&
+    isInDoubleQuotes &&
     previous === '"' &&
     isEscaped(textBefore, textBefore.length - 1)
   ) {
@@ -1224,7 +1245,9 @@ function parsedText(markdown: string): { text: string; chunks: Passage[] } {
     link: (children, { href, title }) => {
       chunks.push({ text: href, kind: "link" });
       titles.push(title ?? "");
-      return children;
+
+      // An autolink's label is its destination, which reads as one.
+      return children === href ? "" : children;
     },
     image: (children, { src, title }) => {
       chunks.push({ text: src, kind: "link" });
@@ -1553,11 +1576,8 @@ function commandHookPassages(hook: unknown): Passage[] {
 /** A shell an exec-form hook can hand a script. */
 const SHELL_COMMAND = /(?:^|\/)(?:ba|da|k|z)?sh$/;
 
-/** An option that gives a shell its script, as -c or -lc do. */
-const SCRIPT_OPTION = /^-[a-z]*c[a-z]*$/i;
-
-/** A shell option that takes the next argument as its value. */
-const OPTION_WITH_VALUE = /^(?:[-+][oO]|--rcfile|--init-file)$/;
+/** A long shell option that takes the next argument as its value. */
+const LONG_OPTION_WITH_VALUE = /^--(?:rcfile|init-file)$/;
 
 /**
  * The script an exec-form hook hands a shell after -c, if it does. Options
@@ -1576,15 +1596,22 @@ function execFormScript(command: string, args: unknown[]): string | undefined {
       return undefined;
     }
 
-    if (SCRIPT_OPTION.test(arg)) {
-      const script: unknown = args[index + 1];
+    if (arg.startsWith("--")) {
+      index += LONG_OPTION_WITH_VALUE.test(arg) ? 1 : 0;
+      continue;
+    }
+
+    // In a bundle such as -euo pipefail, each o or O takes the next value,
+    // and the script follows them.
+    const values = arg.replaceAll(/[^oO]/g, "").length;
+
+    if (arg.startsWith("-") && arg.includes("c")) {
+      const script: unknown = args[index + values + 1];
 
       return typeof script === "string" ? script : undefined;
     }
 
-    if (OPTION_WITH_VALUE.test(arg)) {
-      index++;
-    }
+    index += values;
   }
 
   return undefined;
