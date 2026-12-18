@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly FGILIO_PLUGINS=(coding polish fgilio-review ship-it)
+readonly FGILIO_PLUGINS=(coding polish maintainability-review ship-it)
 
 work_directory=$(mktemp -d) || {
   echo 'cloud-setup: mktemp failed, skipping setup'
