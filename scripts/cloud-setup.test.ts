@@ -16,7 +16,7 @@ import { join } from "node:path";
 const setupScript = join(import.meta.dir, "..", "cloud-setup.sh");
 const realBash = Bun.which("bash") ?? "/bin/bash";
 
-const PLUGINS = ["coding", "polish", "fgilio-review", "ship-it"];
+const PLUGINS = ["coding", "polish", "maintainability-review", "ship-it"];
 
 // PATH holds only these stubs and the system tools the script runs, so every
 // program it reaches outside the machine is a stub that records its call.

@@ -14,7 +14,7 @@ Franco Gilio's plugin marketplace for [Claude Code](https://code.claude.com). Ad
 - **coding** ([fgilio/coding-skill](https://github.com/fgilio/coding-skill)): Franco's code style and change-landing preferences.
 - **skill-design-philosophy** ([fgilio/skill-design-philosophy-skill](https://github.com/fgilio/skill-design-philosophy-skill)): design philosophy for creating outstanding Claude Code skills.
 - **polish** ([fgilio/polish-skill](https://github.com/fgilio/polish-skill)): reviews a scope in search of simplifications, unifications, and reductions in cognitive load.
-- **fgilio-review** ([fgilio/fgilio-review-skill](https://github.com/fgilio/fgilio-review-skill)): audits a scope through the `coding` and `polish` skills merged into one prioritized list.
+- **maintainability-review** ([fgilio/maintainability-review-skill](https://github.com/fgilio/maintainability-review-skill)): audits a scope through the `coding` and `polish` skills merged into one prioritized list.
 - **fgilio-audit** ([fgilio/fgilio-audit-skill](https://github.com/fgilio/fgilio-audit-skill)): audit-only search for materially useful simplifications in a diff, branch, project, or multi-repo feature. Based on [Aaron Francis's "Audit your codebase" prompt](https://gist.github.com/aarondfrancis/8735edbe48532f97ee5ea818db4dbd47).
 - **tool-lines** ([fgilio/tool-lines-mod](https://github.com/fgilio/tool-lines-mod)): draws each tool call as one compact line. Click a line to see its full input and result in a side pane. Fork of the `tool-lines` mod in [Tickloop/claude-mods](https://github.com/Tickloop/claude-mods).
 - **repo-links** ([fgilio/repo-links-mod](https://github.com/fgilio/repo-links-mod)): turns `repo#123` and `owner/repo#123` in Claude's replies into links to the GitHub pull request or issue.
@@ -32,7 +32,7 @@ s=~/.claude/settings.json
 jq '.extraKnownMarketplaces.fgilio.autoUpdate = true' "$s" > "$s.tmp" && mv "$s.tmp" "$s"
 ```
 
-[cloud-setup.sh](cloud-setup.sh) installs `coding`, `polish`, `fgilio-review` and `ship-it`, and nothing else: the CLIs, the user settings and `CLAUDE.md` stay with the environment's own setup script. Every install is best effort and time-boxed, so a failed one never blocks the session, and the last line counts the failures.
+[cloud-setup.sh](cloud-setup.sh) installs `coding`, `polish`, `maintainability-review` and `ship-it`, and nothing else: the CLIs, the user settings and `CLAUDE.md` stay with the environment's own setup script. Every install is best effort and time-boxed, so a failed one never blocks the session, and the last line counts the failures.
 
 Claude Code caches the environment for about seven days and reruns the setup script only when its text changes. Auto-update brings each plugin's latest version to every session, but a change to `cloud-setup.sh` itself (a plugin or a CLI it adds) waits for the next rebuild. To pick it up sooner, change the setup script, for example by bumping a `# rev` comment.
 
